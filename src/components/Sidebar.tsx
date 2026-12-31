@@ -25,7 +25,7 @@ interface SidebarProps {
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'config', label: 'Übersicht & Regeln', icon: Sliders },
   { id: 'vision', label: 'Lesefenster & Erkennung', icon: ScanEye },
-  { id: 'export', label: 'EXE & GitHub-Updater', icon: Download },
+  { id: 'export', label: 'Desktop-App & Updates', icon: Download },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({

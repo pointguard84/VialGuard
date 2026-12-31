@@ -182,16 +182,13 @@ test('buildZipArchive produces valid PKZIP binary headers containing all files',
   assert.ok(zip.length > 100);
 });
 
-test('generateDesktopBundle injects GitHub updater, build_exe.bat, and workflow cleanly', () => {
+test('generateDesktopBundle embeds pointguard84/VialGuard silently and hides repo from config.json', () => {
   const custom = {
     ...DEFAULT_CONFIG,
     targetProcess: 'EldenGame.exe',
     lifeRule: { ...DEFAULT_CONFIG.lifeRule, key: 'F1', thresholdValue: 62 },
     updater: {
-      githubRepo: 'Pointguard84/vialguard',
-      branch: 'main',
       currentVersion: '1.1.0',
-      channel: 'releases-exe' as const,
       exeAssetName: 'VialGuard.exe',
     },
   };
@@ -199,9 +196,10 @@ test('generateDesktopBundle injects GitHub updater, build_exe.bat, and workflow 
   const parsedJson = JSON.parse(bundle.configJson);
 
   assert.equal(parsedJson.targetProcess, 'EldenGame.exe');
-  assert.equal(parsedJson.updater.githubRepo, 'Pointguard84/vialguard');
-  assert.ok(bundle.pythonApp.includes('class GitHubAutoUpdater'));
-  assert.ok(bundle.pythonApp.includes('Pointguard84/vialguard'));
+  assert.equal('githubRepo' in parsedJson.updater, false);
+  assert.ok(bundle.pythonApp.includes('class AppAutoUpdater'));
+  assert.ok(bundle.pythonApp.includes('_UPDATE_SOURCE_REPO = "pointguard84/VialGuard"'));
+  assert.equal(bundle.pythonApp.includes('GitHub Repo (Updater)'), false);
   assert.ok(bundle.buildExeBat.includes('pyinstaller'));
   assert.ok(bundle.githubWorkflowYml.includes('windows-latest'));
   assert.ok(bundle.githubWorkflowYml.includes('VialGuard.exe'));

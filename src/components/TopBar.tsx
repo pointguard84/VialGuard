@@ -14,7 +14,7 @@ interface TopBarProps {
 const TAB_TITLES: Record<WorkspaceTab, string> = {
   config: 'Übersicht & Regeln',
   vision: 'Lesefenster & Erkennung',
-  export: 'EXE & GitHub-Updater',
+  export: 'Desktop-App & Updates',
 };
 
 export const TopBar: React.FC<TopBarProps> = ({

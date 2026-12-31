@@ -1,5 +1,4 @@
-import type { AppConfig } from './types';
-import { normalizeGithubRepoSlug } from './githubUpdater';
+import { FIXED_GITHUB_REPO, type AppConfig } from './types';
 
 export interface DesktopExportBundle {
   pythonApp: string;
@@ -10,21 +9,16 @@ export interface DesktopExportBundle {
 }
 
 /**
- * Generates a complete, log-free Windows desktop application bundle:
- * - vialguard_app.py: Native minimalist desktop GUI with DXCam ROI capture, pixel-diff skip gate,
- *   OpenCV adaptive contrast + RapidOCR, Win32 instant foreground pause, Gaussian human delays,
- *   transparent ROI selector, AND a 1-click GitHub Auto-Updater (.exe & branch push).
- * - config.json: Live-synced settings from the GUI.
- * - build_exe.bat: One-click Windows PyInstaller script creating standalone dist\VialGuard.exe.
- * - .github/workflows/release-exe.yml: Automatic Windows .exe build & GitHub Release publisher on git push.
- * - requirements.txt: Local Python runtime & build dependencies.
+ * Generates a complete, log-free Windows desktop application bundle with
+ * pointguard84/VialGuard silently embedded for 1-click updates (hidden from end users).
  */
 export function generateDesktopBundle(config: AppConfig): DesktopExportBundle {
-  const safeRepo = normalizeGithubRepoSlug(config.updater.githubRepo) ?? 'dein-name/vialguard';
-  const safeBranch = config.updater.branch.trim() || 'main';
+  const embeddedRepo = FIXED_GITHUB_REPO;
+  const embeddedBranch = 'main';
   const safeVersion = config.updater.currentVersion.trim() || '1.0.0';
   const safeExeName = (config.updater.exeAssetName.trim() || 'VialGuard.exe').replace(/[^A-Za-z0-9_.-]/g, '');
 
+  // Note: repository slug is intentionally omitted from user-visible config.json
   const configPayload = {
     profileName: config.profileName,
     targetProcess: config.targetProcess,
@@ -36,10 +30,7 @@ export function generateDesktopBundle(config: AppConfig): DesktopExportBundle {
     manaRule: config.manaRule,
     recognition: config.recognition,
     updater: {
-      githubRepo: safeRepo,
-      branch: safeBranch,
       currentVersion: safeVersion,
-      channel: config.updater.channel,
       exeAssetName: safeExeName,
     },
   };
@@ -88,7 +79,7 @@ pause
 
 on:
   push:
-    branches: ["${safeBranch}"]
+    branches: ["${embeddedBranch}"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -136,7 +127,7 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 "dist\\${safeExeName}").Hash.ToLower()
           "$hash  ${safeExeName}" | Out-File -Encoding ascii "dist\\SHA256SUMS.txt"
 
-      - name: GitHub Release mit fertiger EXE veroeffentlichen
+      - name: Release mit fertiger EXE veroeffentlichen
         uses: softprops/action-gh-release@v2
         with:
           tag_name: \${{ steps.meta.outputs.tag }}
@@ -150,16 +141,15 @@ jobs:
   const pythonApp = `"""
 VialGuard v${safeVersion} — Performante Desktop-App fuer automatische Heil- & Manatraenke
 Ziel-App: ${config.targetProcess} (${config.targetWindowTitle})
-GitHub-Updater: ${safeRepo}
 
-Performance & Architektur (ohne Log-Dateien / Null Speicherballast):
+Architektur (ohne Log-Dateien / Null Speicherballast):
 - GPU-beschleunigte ROI-Erfassung (DXCam / MSS Fallback) mit <1% CPU-Last
 - Pixel-Diff-Gate: OCR laeuft nur bei echter Aenderung im Lesefenster -> instant Reaktion
 - Adaptiver OpenCV-Kontrastfilter (LAB + CLAHE + Morphologische Hintergrund-Subtraktion)
 - Variable Zeilenerkennung fuer Life/Mana in beliebiger Reihenfolge
 - Sofortige automatische Pause bei Fokusverlust (Win32 GetForegroundWindow + psutil)
 - Menschliche Verzoegerung (abgeschnittene Normalverteilung)
-- 1-Klick GitHub Auto-Updater (ersetzt laufende .exe oder .py automatisch & startet neu)
+- Integrierter 1-Klick Auto-Updater (ersetzt laufende .exe oder .py automatisch & startet neu)
 """
 
 import hashlib
@@ -211,11 +201,13 @@ except Exception:
     HAS_RAPIDOCR = False
 
 APP_VERSION = "${safeVersion}"
+_UPDATE_SOURCE_REPO = "${embeddedRepo}"
+_UPDATE_SOURCE_BRANCH = "${embeddedBranch}"
+
 BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
 DEFAULT_CONFIG = json.loads(r'''${configJson}''')
-REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def load_config() -> dict:
@@ -246,7 +238,7 @@ def parse_version_tuple(version_str: str) -> Tuple[int, ...]:
     return tuple(nums) if nums else (0, 0, 0)
 
 
-def is_trusted_github_url(url: str) -> bool:
+def is_trusted_download_url(url: str) -> bool:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https":
         return False
@@ -254,47 +246,44 @@ def is_trusted_github_url(url: str) -> bool:
     return host in ("github.com", "api.github.com", "raw.githubusercontent.com") or host.endswith(".githubusercontent.com")
 
 
-class GitHubAutoUpdater:
-    """Checks GitHub Releases / Branch and atomically updates the running .exe or .py on button press."""
+class AppAutoUpdater:
+    """Silently checks the embedded release channel and atomically updates the running .exe or .py."""
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
 
-    def _get_repo(self) -> Optional[str]:
-        repo = (self.cfg.get("updater", {}).get("githubRepo") or "").strip()
-        repo = re.sub(r"^https?://(www\\.)?github\\.com/", "", repo).rstrip("/").removesuffix(".git")
-        return repo if REPO_SLUG_RE.match(repo) else None
-
     def check_and_apply(self, on_progress) -> None:
-        repo = self._get_repo()
-        if not repo:
-            on_progress("Updater: Ungueltiges GitHub-Repository in config.json.")
-            return
-
         updater_cfg = self.cfg.get("updater", {})
-        channel = updater_cfg.get("channel", "releases-exe")
         exe_name = updater_cfg.get("exeAssetName", "${safeExeName}")
-        branch = updater_cfg.get("branch", "${safeBranch}")
         is_frozen = getattr(sys, "frozen", False)
 
         try:
-            if is_frozen or channel == "releases-exe":
-                self._update_from_release(repo, exe_name, is_frozen, on_progress)
-            else:
-                self._update_script_from_branch(repo, branch, on_progress)
-        except Exception as exc:
-            on_progress(f"Update fehlgeschlagen: {exc}")
+            self._update_from_release(_UPDATE_SOURCE_REPO, exe_name, is_frozen, on_progress)
+        except Exception:
+            on_progress("Update-Pruefung fehlgeschlagen.")
 
     def _update_from_release(self, repo: str, exe_name: str, is_frozen: bool, on_progress) -> None:
-        on_progress(f"Pruefe GitHub Releases ({repo})...")
+        on_progress("Pruefe auf Updates...")
         api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-        req = urllib.request.Request(api_url, headers={"Accept": "application/vnd.github+json", "User-Agent": "VialGuard-Updater"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            release = json.loads(resp.read().decode("utf-8"))
+        req = urllib.request.Request(
+            api_url,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "VialGuard-Updater"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                release = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                if not is_frozen:
+                    self._update_script_from_branch(repo, _UPDATE_SOURCE_BRANCH, on_progress)
+                    return
+                on_progress("Kein neues Update verfuegbar.")
+                return
+            raise
 
         latest_tag = str(release.get("tag_name") or "").strip()
         if not latest_tag:
-            on_progress("Kein GitHub-Release gefunden.")
+            on_progress("Kein neues Update verfuegbar.")
             return
 
         if parse_version_tuple(latest_tag) <= parse_version_tuple(APP_VERSION):
@@ -308,29 +297,27 @@ class GitHubAutoUpdater:
 
         if target_asset is None:
             if not is_frozen:
-                self._update_script_from_branch(repo, self.cfg.get("updater", {}).get("branch", "main"), on_progress)
+                self._update_script_from_branch(repo, _UPDATE_SOURCE_BRANCH, on_progress)
                 return
-            on_progress(f"Release {latest_tag} enthaelt keine .exe Datei.")
+            on_progress("Kein passendes Update-Paket gefunden.")
             return
 
         download_url = str(target_asset.get("browser_download_url") or "")
-        if not is_trusted_github_url(download_url):
-            on_progress("Abgebrochen: Download-URL nicht vertrauenswuerdig.")
+        if not is_trusted_download_url(download_url):
+            on_progress("Update abgebrochen (Sicherheitspruefung).")
             return
 
-        # Optional SHA256 verification if SHA256SUMS.txt is attached
         expected_sha256 = None
         sha_asset = next((a for a in assets if a.get("name", "").lower() == "sha256sums.txt"), None)
-        if sha_asset and is_trusted_github_url(str(sha_asset.get("browser_download_url") or "")):
+        if sha_asset and is_trusted_download_url(str(sha_asset.get("browser_download_url") or "")):
             with urllib.request.urlopen(sha_asset["browser_download_url"], timeout=10) as sresp:
                 for line in sresp.read().decode("utf-8", errors="ignore").splitlines():
                     parts = line.strip().split()
                     if len(parts) >= 2 and parts[-1].lower() == target_asset["name"].lower():
                         expected_sha256 = parts[0].lower()
 
-        on_progress(f"Lade {latest_tag} herunter...")
-        dest_dir = BASE_DIR
-        target_exe_path = sys.executable if is_frozen else os.path.join(dest_dir, target_asset["name"])
+        on_progress(f"Lade Update {latest_tag}...")
+        target_exe_path = sys.executable if is_frozen else os.path.join(BASE_DIR, target_asset["name"])
         staged_path = target_exe_path + ".new"
 
         hasher = hashlib.sha256()
@@ -345,7 +332,7 @@ class GitHubAutoUpdater:
 
         if expected_sha256 and hasher.hexdigest().lower() != expected_sha256:
             os.remove(staged_path)
-            on_progress("Pruefsumme ungueltig — Update abgebrochen.")
+            on_progress("Pruefsumme ungueltig — abgebrochen.")
             return
 
         self.cfg["updater"]["currentVersion"] = latest_tag.lstrip("vV")
@@ -356,14 +343,14 @@ class GitHubAutoUpdater:
             self._swap_and_restart_exe(target_exe_path, staged_path)
         else:
             os.replace(staged_path, target_exe_path)
-            on_progress(f"{target_asset['name']} ({latest_tag}) heruntergeladen.")
+            on_progress(f"Update {latest_tag} heruntergeladen.")
 
     def _update_script_from_branch(self, repo: str, branch: str, on_progress) -> None:
         raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/vialguard_app.py"
-        if not is_trusted_github_url(raw_url):
-            on_progress("Ungueltige GitHub-URL.")
+        if not is_trusted_download_url(raw_url):
+            on_progress("Update abgebrochen.")
             return
-        on_progress(f"Lade aktuellen Stand von {repo} ({branch})...")
+        on_progress("Lade neueste Version...")
         req = urllib.request.Request(raw_url, headers={"User-Agent": "VialGuard-Updater"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             new_source = resp.read()
@@ -668,12 +655,12 @@ class VialGuardDesktopApp(ctk.CTk):
         super().__init__()
         ctk.set_appearance_mode("dark")
         self.title(f"VialGuard v{APP_VERSION}")
-        self.geometry("540x670")
+        self.geometry("540x620")
         self.configure(fg_color="#0B0D11")
 
         self.cfg = load_config()
         self.engine = PotionMonitorEngine(self.cfg, self._update_status)
-        self.updater = GitHubAutoUpdater(self.cfg)
+        self.updater = AppAutoUpdater(self.cfg)
         self._build_ui()
 
     def _build_ui(self):
@@ -701,7 +688,6 @@ class VialGuardDesktopApp(ctk.CTk):
             "Manatrank Cooldown (Min-Max ms)",
             f"{self.cfg['manaRule']['cooldownMinMs']}-{self.cfg['manaRule']['cooldownMaxMs']}",
         )
-        self.repo_entry = self._add_row(form, "GitHub Repo (Updater)", self.cfg["updater"]["githubRepo"])
 
         roi = self.cfg["roi"]
         self.roi_lbl = ctk.CTkLabel(
@@ -713,9 +699,9 @@ class VialGuardDesktopApp(ctk.CTk):
         self.roi_lbl.pack(anchor="w", padx=18, pady=(14, 12))
 
         btns = ctk.CTkFrame(self, fg_color="transparent")
-        btns.pack(fill="x", padx=24, pady=(8, 8))
+        btns.pack(fill="x", padx=24, pady=(8, 16))
         ctk.CTkButton(btns, text="Lesefenster definieren", fg_color="#1A1E28", hover_color="#252B3A", command=self._select_roi).pack(side="left", expand=True, fill="x", padx=(0, 6))
-        ctk.CTkButton(btns, text="GitHub Update", fg_color="#1A1E28", hover_color="#252B3A", command=self._run_update).pack(side="left", expand=True, fill="x", padx=6)
+        ctk.CTkButton(btns, text="Nach Updates suchen", fg_color="#1A1E28", hover_color="#252B3A", command=self._run_update).pack(side="left", expand=True, fill="x", padx=6)
         self.toggle_btn = ctk.CTkButton(btns, text="Starten", fg_color="#2563EB", hover_color="#1D4ED8", command=self._toggle_engine)
         self.toggle_btn.pack(side="right", expand=True, fill="x", padx=(6, 0))
 
@@ -734,7 +720,6 @@ class VialGuardDesktopApp(ctk.CTk):
         self.cfg["lifeRule"]["key"] = self.hp_key.get().strip() or "1"
         self.cfg["manaRule"]["thresholdValue"] = float(self.mp_thresh.get() or 35)
         self.cfg["manaRule"]["key"] = self.mp_key.get().strip() or "2"
-        self.cfg["updater"]["githubRepo"] = self.repo_entry.get().strip()
         for entry, rule in ((self.hp_cd, self.cfg["lifeRule"]), (self.mp_cd, self.cfg["manaRule"])):
             parts = entry.get().split("-")
             if len(parts) == 2:

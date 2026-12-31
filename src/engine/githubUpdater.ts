@@ -164,9 +164,9 @@ export async function checkGithubLatestRelease(
         exeDownloadUrl: null,
         exeFileName: null,
         exeSizeBytes: null,
-        releaseUrl: `https://github.com/${slug}/releases`,
+        releaseUrl: null,
         publishedAt: null,
-        message: `Kein Release unter ${slug} gefunden. Pushe den enthaltenen GitHub-Workflow, um automatisch eine fertige .exe zu bauen.`,
+        message: 'Aktuell ist noch keine neue Release-Version veröffentlicht.',
       };
     }
 
@@ -180,7 +180,7 @@ export async function checkGithubLatestRelease(
         exeSizeBytes: null,
         releaseUrl: null,
         publishedAt: null,
-        message: `GitHub API antwortete mit Status ${res.status}.`,
+        message: 'Update-Prüfung momentan nicht verfügbar. Bitte später erneut versuchen.',
       };
     }
 
@@ -196,7 +196,7 @@ export async function checkGithubLatestRelease(
       exeSizeBytes: null,
       releaseUrl: null,
       publishedAt: null,
-      message: 'Verbindung zu GitHub fehlgeschlagen. Prüfe Repository-Name und Netzwerk.',
+      message: 'Update-Server nicht erreichbar. Bitte Netzwerkverbindung prüfen.',
     };
   }
 }

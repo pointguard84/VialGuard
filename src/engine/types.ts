@@ -15,13 +15,10 @@ export type SceneBackground =
 
 export type WorkspaceTab = 'config' | 'vision' | 'export';
 
-export type UpdateChannel = 'releases-exe' | 'branch-push';
+export const FIXED_GITHUB_REPO = 'pointguard84/VialGuard';
 
 export interface UpdaterConfig {
-  githubRepo: string;
-  branch: string;
   currentVersion: string;
-  channel: UpdateChannel;
   exeAssetName: string;
 }
 
@@ -137,10 +134,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     ocrNoiseCorrection: true,
   },
   updater: {
-    githubRepo: 'dein-name/vialguard',
-    branch: 'main',
     currentVersion: '1.0.0',
-    channel: 'releases-exe',
     exeAssetName: 'VialGuard.exe',
   },
 };
