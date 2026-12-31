@@ -529,40 +529,38 @@ func (a *desktopApp) monitorLoop() {
 		changed := wasPaused
 		wasPaused = false
 
-		// 1. Dedicated Life ROI with pixel-diff skip gate + flicker-free tracker
+		// 1. Dedicated Life ROI with instant changed-pixel diff gate + zero-flapping tracker
 		if lifeFrame := GrabROIBGRA(cfg.LifeROI); lifeFrame != nil {
-			diff := ComputeRegionDiffScore(prevLifeFrame, lifeFrame)
-			if prevLifeFrame == nil || diff >= cfg.Recognition.DiffThreshold || lifeTracker.NeedsRefresh() {
+			if prevLifeFrame == nil || HasSignificantFrameChange(prevLifeFrame, lifeFrame, cfg.Recognition.DiffThreshold) || lifeTracker.NeedsRefresh() {
 				prevLifeFrame = lifeFrame
 				lastLife = lifeTracker.UpdateFromBGRA(lifeFrame, cfg.LifeROI.Width, cfg.LifeROI.Height, cfg.Recognition, now)
 				changed = true
 			}
 		}
 
-		// 2. Dedicated Mana ROI with pixel-diff skip gate + flicker-free tracker
+		// 2. Dedicated Mana ROI with instant changed-pixel diff gate + zero-flapping tracker
 		if manaFrame := GrabROIBGRA(cfg.ManaROI); manaFrame != nil {
-			diff := ComputeRegionDiffScore(prevManaFrame, manaFrame)
-			if prevManaFrame == nil || diff >= cfg.Recognition.DiffThreshold || manaTracker.NeedsRefresh() {
+			if prevManaFrame == nil || HasSignificantFrameChange(prevManaFrame, manaFrame, cfg.Recognition.DiffThreshold) || manaTracker.NeedsRefresh() {
 				prevManaFrame = manaFrame
 				lastMana = manaTracker.UpdateFromBGRA(manaFrame, cfg.ManaROI.Width, cfg.ManaROI.Height, cfg.Recognition, now)
 				changed = true
 			}
 		}
 
-		// Trigger Life potion using user Min-Delay + automatic 0..100ms randomization
+		// Trigger Life potion immediately with subtle micro-jitter, enforcing Min-Delay + automatic 0..100ms cooldown
 		if EvaluateThreshold(lastLife, cfg.LifeRule) && now.After(lifeCdUntil) {
 			cdMs := SampleMinPlusRandom100Ms(cfg.LifeRule.CooldownMinMs, rng)
 			lifeCdUntil = now.Add(time.Duration(cdMs) * time.Millisecond)
-			delayMs := SampleTruncatedGaussian(0, float64(AutoRandomDelayMs), rng)
+			delayMs := SampleTruncatedGaussian(4, 22, rng)
 			holdMs := SampleTruncatedGaussian(float64(cfg.LifeRule.KeyHoldMinMs), float64(cfg.LifeRule.KeyHoldMaxMs), rng)
 			go a.triggerHumanKey(cfg.LifeRule.Key, delayMs, holdMs)
 		}
 
-		// Trigger Mana potion using user Min-Delay + automatic 0..100ms randomization
+		// Trigger Mana potion immediately with subtle micro-jitter, enforcing Min-Delay + automatic 0..100ms cooldown
 		if EvaluateThreshold(lastMana, cfg.ManaRule) && now.After(manaCdUntil) {
 			cdMs := SampleMinPlusRandom100Ms(cfg.ManaRule.CooldownMinMs, rng)
 			manaCdUntil = now.Add(time.Duration(cdMs) * time.Millisecond)
-			delayMs := SampleTruncatedGaussian(0, float64(AutoRandomDelayMs), rng)
+			delayMs := SampleTruncatedGaussian(4, 22, rng)
 			holdMs := SampleTruncatedGaussian(float64(cfg.ManaRule.KeyHoldMinMs), float64(cfg.ManaRule.KeyHoldMaxMs), rng)
 			go a.triggerHumanKey(cfg.ManaRule.Key, delayMs, holdMs)
 		}

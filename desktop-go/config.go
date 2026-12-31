@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	AppVersion           = "1.2.0"
+	AppVersion           = "1.2.1"
 	AutoRandomDelayMs    = 100
 	EmbeddedConfigMagic  = "VIALGUARD_CFG_V1" // 16 bytes
 	EmbeddedConfigFooter = "VGCFGEND"         // 8 bytes
@@ -114,8 +114,8 @@ func DefaultConfig() AppConfig {
 			PreprocessMode:     "adaptive-contrast",
 			LifeKeywords:       []string{"life", "leben", "hp", "lp", "health"},
 			ManaKeywords:       []string{"mana", "mp", "magicka", "sp"},
-			DiffThreshold:      2.0,
-			PollIntervalMs:     25,
+			DiffThreshold:      1.2,
+			PollIntervalMs:     16,
 			AllowSwappedOrder:  true,
 			OcrNoiseCorrection: true,
 		},
@@ -242,7 +242,7 @@ func normalizeConfig(cfg *AppConfig) {
 	}
 
 	if cfg.Recognition.PollIntervalMs < 10 {
-		cfg.Recognition.PollIntervalMs = 25
+		cfg.Recognition.PollIntervalMs = 16
 	}
 	if len(cfg.Recognition.LifeKeywords) == 0 {
 		cfg.Recognition.LifeKeywords = def.Recognition.LifeKeywords

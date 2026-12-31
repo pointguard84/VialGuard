@@ -144,7 +144,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     ocrNoiseCorrection: true,
   },
   updater: {
-    currentVersion: '1.2.0',
+    currentVersion: '1.2.1',
     exeAssetName: 'VialGuard.exe',
   },
 };

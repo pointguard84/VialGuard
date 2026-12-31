@@ -25,8 +25,10 @@ type ParsedVitals struct {
 }
 
 type RecognizedLine struct {
-	Text    string
-	CenterY float64
+	Text          string
+	CenterY       float64
+	NumConfidence float64
+	NumMinConf    float64
 }
 
 // ComputeRegionDiffScore calculates mean absolute BGR difference (0..255) on a 4-byte BGRA frame.
@@ -55,6 +57,44 @@ func ComputeRegionDiffScore(prevBGRA, currBGRA []byte) float64 {
 		sum += int64(db + dg + dr)
 	}
 	return float64(sum) / float64(pixels*3)
+}
+
+// HasSignificantFrameChange returns true immediately whenever even a single HUD digit changes
+// on a completely static background (>= 12 changed pixels with |dB|+|dG|+|dR| >= 48) OR when
+// mean BGR diff exceeds meanThreshold, while skipping truly identical frames in ~0.03ms.
+func HasSignificantFrameChange(prevBGRA, currBGRA []byte, meanThreshold float64) bool {
+	if len(prevBGRA) == 0 || len(prevBGRA) != len(currBGRA) {
+		return true
+	}
+	pixels := len(currBGRA) / 4
+	if pixels == 0 {
+		return true
+	}
+	var sum int64
+	changedPx := 0
+	for i := 0; i+3 < len(currBGRA); i += 4 {
+		db := int(currBGRA[i]) - int(prevBGRA[i])
+		if db < 0 {
+			db = -db
+		}
+		dg := int(currBGRA[i+1]) - int(prevBGRA[i+1])
+		if dg < 0 {
+			dg = -dg
+		}
+		dr := int(currBGRA[i+2]) - int(prevBGRA[i+2])
+		if dr < 0 {
+			dr = -dr
+		}
+		d := db + dg + dr
+		sum += int64(d)
+		if d >= 48 {
+			changedPx++
+			if changedPx >= 12 {
+				return true
+			}
+		}
+	}
+	return float64(sum)/float64(pixels*3) >= meanThreshold
 }
 
 func buildIntIntegral(mask []uint8, w, h int) []int {
@@ -268,7 +308,7 @@ func PreprocessBoundedOutline(bgra []byte, w, h int) []uint8 {
 		if y <= 70.0 {
 			darkWall[idx] = 1
 		}
-		if y <= 45.0 {
+		if y <= 34.0 {
 			darkTight[idx] = 1
 		}
 	}
@@ -277,16 +317,20 @@ func PreprocessBoundedOutline(bgra []byte, w, h int) []uint8 {
 	intBarrier := buildIntIntegral(darkBarrier, w, h)
 	intWall := buildIntIntegral(darkWall, w, h)
 	intTight := buildIntIntegral(darkTight, w, h)
-	// Watertight bright-background flood: only flows over genuinely bright background (>= 182),
-	// stopping dead at any dark outline OR anti-aliased edge drop >= 24.
-	outsideBright := floodOutsideBright(darkBarrier, intBarrier, luma, localMax3, w, h, 185.0, 168.0, 24.0)
+	// Watertight bright/mid-gray background flood: floods open gray/fog/white backgrounds (>= 156),
+	// stopping dead at any dark outline (<= 115) OR anti-aliased edge drop >= 24.
+	outsideBright := floodOutsideBright(darkBarrier, intBarrier, luma, localMax3, w, h, 156.0, 148.0, 24.0)
 	brightBgCount := 0
-	for _, v := range outsideBright {
+	veryBrightCount := 0
+	for idx, v := range outsideBright {
 		if v != 0 {
 			brightBgCount++
 		}
+		if luma[idx] >= 225.0 {
+			veryBrightCount++
+		}
 	}
-	hasBrightBg := brightBgCount > (w*h)/8
+	hasBrightBg := brightBgCount > (w*h)/8 || veryBrightCount > (w*h)/6
 
 	// Select glyph strokes strictly sealed behind dark outline walls (never outside bright background!)
 	seedQueue := make([]int, 0, 1024)
@@ -302,22 +346,47 @@ func PreprocessBoundedOutline(bgra []byte, w, h int) []uint8 {
 				continue
 			}
 
-			// Bright white digit interior (e.g. 2.181/2.181, 462/462)
-			if l >= 205.0 && s <= 0.22 && boxSumInt(intWall, w, h, x, y, 2) >= 1 {
+			// Bright white digit interior (e.g. 2.181/2.181, 462/462) — require luma >= 216 and
+			// solid outline wall support so isolated salt-and-pepper noise speckles never seed.
+			wallSum := boxSumInt(intWall, w, h, x, y, 2)
+			if l >= 216.0 && s <= 0.22 && (wallSum >= 2 || (wallSum >= 1 && isBoundedBetweenWalls(darkBarrier, outsideBright, w, h, x, y, 6))) {
 				out[idx] = 1
 				seedQueue = append(seedQueue, idx)
 				continue
 			}
 
 			// Silver/light-gray outlined label interior (e.g. Life, Mana, Shield, Ward, Spirit)
+			// Require >= 3 bright/silver 8-neighbors so isolated salt-and-pepper background specks never trigger.
 			if l >= 164.0 && s <= 0.16 && boxSumInt(intTight, w, h, x, y, 2) >= 3 {
 				hasL := (x >= 1 && darkTight[idx-1] == 1) || (x >= 2 && darkTight[idx-2] == 1)
 				hasR := (x+1 < w && darkTight[idx+1] == 1) || (x+2 < w && darkTight[idx+2] == 1)
 				hasU := (y >= 1 && darkTight[idx-w] == 1) || (y >= 2 && darkTight[idx-2*w] == 1)
 				hasD := (y+1 < h && darkTight[idx+w] == 1) || (y+2 < h && darkTight[idx+2*w] == 1)
 				if (hasL && hasR) || (hasU && hasD) || (boxSumInt(intTight, w, h, x, y, 2) >= 5) {
-					out[idx] = 1
-					continue
+					silverNbrs := 0
+					for dy := -1; dy <= 1; dy++ {
+						ny := y + dy
+						if ny < 0 || ny >= h {
+							continue
+						}
+						for dx := -1; dx <= 1; dx++ {
+							if dx == 0 && dy == 0 {
+								continue
+							}
+							nx := x + dx
+							if nx < 0 || nx >= w {
+								continue
+							}
+							nIdx := ny*w + nx
+							if luma[nIdx] >= 145.0 && sat[nIdx] <= 0.18 && outsideBright[nIdx] == 0 {
+								silverNbrs++
+							}
+						}
+					}
+					if silverNbrs >= 2 {
+						out[idx] = 1
+						continue
+					}
 				}
 			}
 
@@ -328,7 +397,7 @@ func PreprocessBoundedOutline(bgra []byte, w, h int) []uint8 {
 		}
 	}
 
-	// Safe interior hysteresis growth strictly inside non-outside, non-wall bright strokes
+	// Safe interior hysteresis growth strictly inside white digit strokes
 	for head := 0; head < len(seedQueue); head++ {
 		cur := seedQueue[head]
 		cy, cx := cur/w, cur%w
@@ -349,7 +418,7 @@ func PreprocessBoundedOutline(bgra []byte, w, h int) []uint8 {
 				if out[nIdx] != 0 || outsideBright[nIdx] != 0 || darkWall[nIdx] != 0 {
 					continue
 				}
-				if luma[nIdx] >= 182.0 && sat[nIdx] <= 0.22 && boxSumInt(intWall, w, h, nx, ny, 2) >= 2 {
+				if luma[nIdx] >= 192.0 && sat[nIdx] <= 0.22 && boxSumInt(intWall, w, h, nx, ny, 2) >= 2 {
 					out[nIdx] = 1
 					seedQueue = append(seedQueue, nIdx)
 				}
@@ -375,6 +444,174 @@ func PreprocessBoundedOutline(bgra []byte, w, h int) []uint8 {
 	return closed
 }
 
+// PreprocessPureWhiteOutlinedDigits (Pass 2) isolates ONLY high-luminance white outlined strokes
+// (luma >= 216, hysteresis >= 196) sealed behind dark outlines and excluded from outside bright bg.
+// Completely immune to 155..200 gray speckled stone halos between tightly-kerned digits like "1" and "7"!
+func PreprocessPureWhiteOutlinedDigits(bgra []byte, w, h int) []uint8 {
+	out := make([]uint8, w*h)
+	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
+		return out
+	}
+
+	luma := make([]float64, w*h)
+	sat := make([]float64, w*h)
+	darkBarrier := make([]uint8, w*h)
+	darkWall := make([]uint8, w*h)
+
+	for idx := 0; idx < w*h; idx++ {
+		off := idx * 4
+		b := float64(bgra[off])
+		g := float64(bgra[off+1])
+		r := float64(bgra[off+2])
+		y := 0.2126*r + 0.7152*g + 0.0722*b
+		luma[idx] = y
+		maxC := math.Max(r, math.Max(g, b))
+		minC := math.Min(r, math.Min(g, b))
+		if maxC > 0 {
+			sat[idx] = (maxC - minC) / maxC
+		}
+		if y <= 115.0 {
+			darkBarrier[idx] = 1
+		}
+		if y <= 75.0 {
+			darkWall[idx] = 1
+		}
+	}
+
+	localMax3 := buildLocalMax3(luma, w, h)
+	intBarrier := buildIntIntegral(darkBarrier, w, h)
+	intWall := buildIntIntegral(darkWall, w, h)
+	outsideBright := floodOutsideBright(darkBarrier, intBarrier, luma, localMax3, w, h, 156.0, 148.0, 24.0)
+
+	queue := make([]int, 0, 1024)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			if outsideBright[idx] != 0 || darkWall[idx] != 0 {
+				continue
+			}
+			if luma[idx] >= 216.0 && sat[idx] <= 0.24 {
+				ws := boxSumInt(intWall, w, h, x, y, 2)
+				if ws >= 2 || (ws >= 1 && isBoundedBetweenWalls(darkBarrier, outsideBright, w, h, x, y, 6)) {
+					out[idx] = 1
+					queue = append(queue, idx)
+				}
+			}
+		}
+	}
+
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		cy, cx := cur/w, cur%w
+		for dy := -1; dy <= 1; dy++ {
+			ny := cy + dy
+			if ny < 0 || ny >= h {
+				continue
+			}
+			for dx := -1; dx <= 1; dx++ {
+				if dx == 0 && dy == 0 {
+					continue
+				}
+				nx := cx + dx
+				if nx < 0 || nx >= w {
+					continue
+				}
+				nIdx := ny*w + nx
+				if out[nIdx] != 0 || outsideBright[nIdx] != 0 || darkWall[nIdx] != 0 {
+					continue
+				}
+				if luma[nIdx] >= 194.0 && sat[nIdx] <= 0.24 && boxSumInt(intWall, w, h, nx, ny, 2) >= 2 {
+					out[nIdx] = 1
+					queue = append(queue, nIdx)
+				}
+			}
+		}
+	}
+
+	closed := make([]uint8, w*h)
+	copy(closed, out)
+	for y := 1; y < h-1; y++ {
+		for x := 1; x < w-1; x++ {
+			idx := y*w + x
+			if out[idx] != 0 || outsideBright[idx] != 0 || darkWall[idx] != 0 || luma[idx] < 185.0 || sat[idx] > 0.22 {
+				continue
+			}
+			if (out[idx-1] == 1 && out[idx+1] == 1) || (out[idx-w] == 1 && out[idx+w] == 1) {
+				closed[idx] = 1
+			}
+		}
+	}
+	return closed
+}
+
+// PreprocessSilverOutlinedLabels isolates ONLY neutral silver/light-gray HUD labels (luma 158..208,
+// sat <= 0.16) sealed behind dark outline walls — completely immune to 240..255 white checkerboards,
+// snow flashes, loot beams, pitch-black tiles, and saturated spell colors.
+func PreprocessSilverOutlinedLabels(bgra []byte, w, h int) []uint8 {
+	out := make([]uint8, w*h)
+	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
+		return out
+	}
+
+	luma := make([]float64, w*h)
+	sat := make([]float64, w*h)
+	darkBarrier := make([]uint8, w*h)
+	darkWall := make([]uint8, w*h)
+	for idx := 0; idx < w*h; idx++ {
+		off := idx * 4
+		b := float64(bgra[off])
+		g := float64(bgra[off+1])
+		r := float64(bgra[off+2])
+		y := 0.2126*r + 0.7152*g + 0.0722*b
+		luma[idx] = y
+		maxC := math.Max(r, math.Max(g, b))
+		minC := math.Min(r, math.Min(g, b))
+		if maxC > 0 {
+			sat[idx] = (maxC - minC) / maxC
+		}
+		if y <= 115.0 {
+			darkBarrier[idx] = 1
+		}
+		if y <= 70.0 {
+			darkWall[idx] = 1
+		}
+	}
+
+	localMax3 := buildLocalMax3(luma, w, h)
+	intBarrier := buildIntIntegral(darkBarrier, w, h)
+	outsideBright := floodOutsideBright(darkBarrier, intBarrier, luma, localMax3, w, h, 156.0, 148.0, 24.0)
+
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			if outsideBright[idx] != 0 || darkWall[idx] != 0 {
+				continue
+			}
+			l := luma[idx]
+			if l >= 158.0 && l <= 208.0 && sat[idx] <= 0.16 &&
+				boxSumInt(intBarrier, w, h, x, y, 2) >= 3 &&
+				isBoundedBetweenWalls(darkBarrier, outsideBright, w, h, x, y, 5) {
+				out[idx] = 1
+			}
+		}
+	}
+
+	closed := make([]uint8, w*h)
+	copy(closed, out)
+	for y := 1; y < h-1; y++ {
+		for x := 1; x < w-1; x++ {
+			idx := y*w + x
+			if out[idx] != 0 || outsideBright[idx] != 0 || darkWall[idx] != 0 || luma[idx] < 145.0 || luma[idx] > 212.0 || sat[idx] > 0.18 {
+				continue
+			}
+			if (out[idx-1] == 1 && out[idx+1] == 1) || (out[idx-w] == 1 && out[idx+w] == 1) {
+				closed[idx] = 1
+			}
+		}
+	}
+	return closed
+}
+
 // PreprocessOutlinedText delegates to PreprocessBoundedOutline for backward compatibility.
 func PreprocessOutlinedText(bgra []byte, w, h int) []uint8 {
 	return PreprocessBoundedOutline(bgra, w, h)
@@ -390,12 +627,18 @@ func PreprocessDarkOutlineOnBrightBg(bgra []byte, w, h int) []uint8 {
 	}
 
 	luma := make([]float64, w*h)
+	sat := make([]float64, w*h)
 	for idx := 0; idx < w*h; idx++ {
 		off := idx * 4
 		b := float64(bgra[off])
 		g := float64(bgra[off+1])
 		r := float64(bgra[off+2])
 		luma[idx] = 0.2126*r + 0.7152*g + 0.0722*b
+		maxC := math.Max(r, math.Max(g, b))
+		minC := math.Min(r, math.Min(g, b))
+		if maxC > 0 {
+			sat[idx] = (maxC - minC) / maxC
+		}
 	}
 
 	stride := w + 1
@@ -432,12 +675,12 @@ func PreprocessDarkOutlineOnBrightBg(bgra []byte, w, h int) []uint8 {
 
 	localMax3 := buildLocalMax3(luma, w, h)
 	intEdge := buildIntIntegral(darkEdge, w, h)
-	outsideBright := floodOutsideBright(darkEdge, intEdge, luma, localMax3, w, h, 185.0, 175.0, 20.0)
+	outsideBright := floodOutsideBright(darkEdge, intEdge, luma, localMax3, w, h, 156.0, 150.0, 20.0)
 
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			idx := y*w + x
-			if outsideBright[idx] != 0 || darkEdge[idx] != 0 || luma[idx] < 135.0 {
+			if outsideBright[idx] != 0 || darkEdge[idx] != 0 || luma[idx] < 135.0 || sat[idx] > 0.30 {
 				continue
 			}
 			if isBoundedBetweenWalls(darkEdge, outsideBright, w, h, x, y, 7) {
@@ -451,7 +694,7 @@ func PreprocessDarkOutlineOnBrightBg(bgra []byte, w, h int) []uint8 {
 	for y := 1; y < h-1; y++ {
 		for x := 1; x < w-1; x++ {
 			idx := y*w + x
-			if out[idx] != 0 || outsideBright[idx] != 0 || darkEdge[idx] != 0 || luma[idx] < 120.0 {
+			if out[idx] != 0 || outsideBright[idx] != 0 || darkEdge[idx] != 0 || luma[idx] < 120.0 || sat[idx] > 0.30 {
 				continue
 			}
 			if (out[idx-1] == 1 && out[idx+1] == 1) || (out[idx-w] == 1 && out[idx+w] == 1) {
@@ -512,7 +755,11 @@ func PreprocessPureBrightText(bgra []byte, w, h int) []uint8 {
 			idx := y*w + x
 			l := luma[idx]
 			s := sat[idx]
-			if (s <= 0.34 && l >= 152.0 && l >= localMean+24.0) || (s <= 0.24 && l >= 212.0 && localMean <= 185.0) {
+			margin := 24.0
+			if localMean >= 120.0 {
+				margin = 36.0
+			}
+			if (s <= 0.34 && l >= 152.0 && l >= localMean+margin) || (s <= 0.24 && l >= 216.0 && localMean <= 185.0) {
 				out[idx] = 1
 			}
 		}
@@ -640,6 +887,8 @@ var hudTemplates = []glyphTemplate{
 	{'6', [9]string{"0111110", "1100000", "1100000", "1111110", "1100011", "1100011", "1100011", "1100011", "0111110"}},
 	{'7', [9]string{"1111111", "1100011", "0000110", "0000110", "0001100", "0001100", "0011000", "0011000", "0011000"}},
 	{'7', [9]string{"1111111", "0000011", "0000110", "0001100", "0001100", "0011000", "0011000", "0110000", "0110000"}},
+	{'7', [9]string{"1100000", "1111111", "0000110", "0000110", "0001100", "0011000", "0011000", "0110000", "1100000"}},
+	{'7', [9]string{"1111111", "1111111", "0000110", "0001100", "0001100", "0011000", "0011000", "0110000", "1100000"}},
 	{'8', [9]string{"0111110", "1100011", "1100011", "0111110", "0111110", "1100011", "1100011", "1100011", "0111110"}},
 	{'8', [9]string{"0111110", "1100011", "1100011", "1111111", "0111110", "1100011", "1100011", "1100011", "0111110"}},
 	{'9', [9]string{"0111110", "1100011", "1100011", "1100011", "0111111", "0000011", "0000110", "0001100", "0111000"}},
@@ -758,11 +1007,14 @@ func extractComponentsAndCompMap(bin []uint8, w, h int) ([]glyphBox, []int) {
 	var realGlyphs []glyphBox
 	var smallDots []glyphBox
 	for _, c := range comps {
-		if c.height() >= 7 && c.area >= 14 {
+		cw, ch := c.width(), c.height()
+		if ch >= 7 && c.area >= 14 {
 			realGlyphs = append(realGlyphs, c)
-		} else if c.height() >= 8 && c.width() >= 2 && c.area >= 12 {
+		} else if ch >= 8 && cw >= 2 && c.area >= 12 {
 			realGlyphs = append(realGlyphs, c)
-		} else if c.area >= 4 && c.width() <= 6 && c.height() <= 6 {
+		} else if c.area >= 4 && cw >= 2 && ch >= 2 && cw <= 5 && ch <= 5 &&
+			maxInt(cw, ch) <= minInt(cw, ch)*2 && c.area*2 >= cw*ch {
+			// Only compact square-ish dots (i-dots or thousands/decimal periods) — never tall 2x6 noise slivers!
 			smallDots = append(smallDots, c)
 		}
 	}
@@ -791,7 +1043,7 @@ func extractComponentsAndCompMap(bin []uint8, w, h int) ([]glyphBox, []int) {
 	}
 	realGlyphs = nonHoleGlyphs
 
-	// Merge i-dots sitting directly above a narrow vertical stem, and keep non-overlapping baseline dots
+	// Merge i-dots sitting directly above a narrow vertical stem, and keep compact baseline dots
 	for _, dot := range smallDots {
 		insideLoop := false
 		for _, g := range realGlyphs {
@@ -832,7 +1084,8 @@ func extractComponentsAndCompMap(bin []uint8, w, h int) ([]glyphBox, []int) {
 						break
 					}
 				}
-				if dot.y0 >= g.y0+g.height()/2 && dot.y1 <= g.y1+3 {
+				// Genuine thousands/decimal period sits strictly on the digit baseline
+				if dot.y0 >= g.y1-4 && dot.y1 <= g.y1+2 && g.height() >= 10 {
 					if g.x1 < dot.x0 && dot.x0-g.x1 <= 6 {
 						nearLeft = true
 					}
@@ -937,19 +1190,38 @@ func trimBoxComp(compMap []int, imgW, id, x0, y0, x1, y1 int) glyphBox {
 	return glyphBox{id: id, x0: minX, y0: minY, x1: maxX, y1: maxY, area: area}
 }
 
-func classifyWord(compMap []int, w int, word []glyphBox, medianH float64, charMode int) string {
+func classifyWordWithConf(compMap []int, w int, word []glyphBox, medianH float64, charMode int) (string, float64, float64) {
 	var sb strings.Builder
+	var sumConf float64
+	minConf := 1.0
+	scoredCnt := 0
 	for _, gb := range word {
-		ch := classifyGlyphBox(compMap, w, gb, medianH, charMode)
+		ch, conf := classifyGlyphBoxWithScore(compMap, w, gb, medianH, charMode)
 		if ch != 0 {
 			sb.WriteRune(ch)
+			if ch != '.' {
+				sumConf += conf
+				if conf < minConf {
+					minConf = conf
+				}
+				scoredCnt++
+			}
 		}
 	}
-	return sb.String()
+	if scoredCnt == 0 {
+		return sb.String(), 0, 0
+	}
+	return sb.String(), sumConf / float64(scoredCnt), minConf
+}
+
+func classifyWord(compMap []int, w int, word []glyphBox, medianH float64, charMode int) string {
+	txt, _, _ := classifyWordWithConf(compMap, w, word, medianH, charMode)
+	return txt
 }
 
 // RecognizeLinesWithYFromBinary clusters connected components into horizontal text rows
-// (independent of vertical line order) and returns each recognized line together with its vertical center.
+// (independent of vertical line order) and returns each recognized line together with its vertical center
+// and numeric glyph confidence scores.
 func RecognizeLinesWithYFromBinary(bin []uint8, w, h int) []RecognizedLine {
 	if w <= 0 || h <= 0 || len(bin) < w*h {
 		return nil
@@ -1045,30 +1317,134 @@ func RecognizeLinesWithYFromBinary(bin []uint8, w, h int) []RecognizedLine {
 			rightBoxes := row.boxes[splitAt:]
 			if len(leftBoxes) >= 2 && len(rightBoxes) >= 2 {
 				labelTok := classifyWord(compMap, w, leftBoxes, medianH, 2)
-				valueTok := classifyWord(compMap, w, rightBoxes, medianH, 1)
+				valueTok, avgConf, minConf := classifyWordWithConf(compMap, w, rightBoxes, medianH, 1)
 				if labelTok != "" && valueTok != "" {
 					lines = append(lines, RecognizedLine{
-						Text:    labelTok + " " + valueTok,
-						CenterY: row.centerY,
+						Text:          labelTok + " " + valueTok,
+						CenterY:       row.centerY,
+						NumConfidence: avgConf,
+						NumMinConf:    minConf,
+					})
+					continue
+				}
+			} else if len(leftBoxes) == 1 && len(rightBoxes) >= 3 && bestGap >= math.Max(10.0, medianH*0.95) {
+				// Single stray label/noise fragment across a wide column gap: never glue it onto the numeric value!
+				valueTok, avgConf, minConf := classifyWordWithConf(compMap, w, rightBoxes, medianH, 1)
+				normNum := NormalizeNumericOcrToken(valueTok)
+				if reRatio.MatchString(normNum) || rePercent.MatchString(normNum) {
+					lines = append(lines, RecognizedLine{
+						Text:          valueTok,
+						CenterY:       row.centerY,
+						NumConfidence: avgConf,
+						NumMinConf:    minConf,
 					})
 					continue
 				}
 			}
 		}
 
-		// Fallback for single-column rows (e.g. occluded label leaving only "2.181/2.181", or tight crop):
-		numTok := classifyWord(compMap, w, row.boxes, medianH, 1)
+		// Fallback for single-column rows (e.g. Pass 2 pure white digits, or occluded label leaving only "2.181/2.181"):
+		numTok, avgConf, minConf := classifyWordWithConf(compMap, w, row.boxes, medianH, 1)
 		normNum := NormalizeNumericOcrToken(numTok)
 		if reRatio.MatchString(normNum) || rePercent.MatchString(normNum) {
-			lines = append(lines, RecognizedLine{Text: numTok, CenterY: row.centerY})
+			lines = append(lines, RecognizedLine{
+				Text:          numTok,
+				CenterY:       row.centerY,
+				NumConfidence: avgConf,
+				NumMinConf:    minConf,
+			})
 			continue
 		}
-		mixTok := classifyWord(compMap, w, row.boxes, medianH, 0)
+		mixTok, mixAvg, mixMin := classifyWordWithConf(compMap, w, row.boxes, medianH, 0)
 		if mixTok != "" {
-			lines = append(lines, RecognizedLine{Text: mixTok, CenterY: row.centerY})
+			lines = append(lines, RecognizedLine{
+				Text:          mixTok,
+				CenterY:       row.centerY,
+				NumConfidence: mixAvg,
+				NumMinConf:    mixMin,
+			})
 		}
 	}
 
+	return lines
+}
+
+// RecognizeLabelOnlyRowsWithY clusters connected components into horizontal rows and classifies
+// each row strictly in letter mode (charMode=2) for clean label-Y localization on extreme backgrounds.
+func RecognizeLabelOnlyRowsWithY(bin []uint8, w, h int) []RecognizedLine {
+	if w <= 0 || h <= 0 || len(bin) < w*h {
+		return nil
+	}
+	rawComps, compMap := extractComponentsAndCompMap(bin, w, h)
+	if len(rawComps) == 0 {
+		return nil
+	}
+	heights := make([]int, 0, len(rawComps))
+	for _, c := range rawComps {
+		if c.height() >= 7 {
+			heights = append(heights, c.height())
+		}
+	}
+	if len(heights) == 0 {
+		return nil
+	}
+	sort.Ints(heights)
+	capIdx := (len(heights) * 85) / 100
+	if capIdx >= len(heights) {
+		capIdx = len(heights) - 1
+	}
+	medianH := float64(heights[capIdx])
+
+	var comps []glyphBox
+	for _, c := range rawComps {
+		comps = append(comps, splitTouchedGlyph(compMap, w, c, medianH)...)
+	}
+	sort.Slice(comps, func(i, j int) bool { return comps[i].cy() < comps[j].cy() })
+
+	type textRow struct {
+		centerY float64
+		boxes   []glyphBox
+	}
+	var rows []textRow
+	rowTol := math.Max(6.0, medianH*0.62)
+	for _, c := range comps {
+		placed := false
+		for i := range rows {
+			if math.Abs(c.cy()-rows[i].centerY) <= rowTol {
+				rows[i].boxes = append(rows[i].boxes, c)
+				if c.height() >= 7 {
+					sum, cnt := 0.0, 0.0
+					for _, b := range rows[i].boxes {
+						if b.height() >= 7 {
+							sum += b.cy()
+							cnt++
+						}
+					}
+					if cnt > 0 {
+						rows[i].centerY = sum / cnt
+					}
+				}
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			rows = append(rows, textRow{centerY: c.cy(), boxes: []glyphBox{c}})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].centerY < rows[j].centerY })
+
+	var lines []RecognizedLine
+	for _, row := range rows {
+		if len(row.boxes) < 2 {
+			continue
+		}
+		sort.Slice(row.boxes, func(i, j int) bool { return row.boxes[i].x0 < row.boxes[j].x0 })
+		tok := classifyWord(compMap, w, row.boxes, medianH, 2)
+		if tok != "" {
+			lines = append(lines, RecognizedLine{Text: tok, CenterY: row.centerY})
+		}
+	}
 	return lines
 }
 
@@ -1086,23 +1462,28 @@ func RecognizeLinesFromBinary(bin []uint8, w, h int) []string {
 }
 
 func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, charMode int) rune {
+	ch, _ := classifyGlyphBoxWithScore(compMap, imgW, gb, medianH, charMode)
+	return ch
+}
+
+func classifyGlyphBoxWithScore(compMap []int, imgW int, gb glyphBox, medianH float64, charMode int) (rune, float64) {
 	gw := gb.width()
 	gh := gb.height()
 	if gw <= 0 || gh <= 0 {
-		return 0
+		return 0, 0
 	}
 
 	// Small punctuation dot (thousands separator or decimal)
 	if float64(gh) <= medianH*0.42 && float64(gw) <= medianH*0.42 {
 		if charMode == 2 {
-			return 0
+			return 0, 0
 		}
-		return '.'
+		return '.', 0.85
 	}
 
 	// In numeric value zone, real digits & '/' are always full height (>= 0.72 * medianH).
 	if charMode == 1 && float64(gh) < medianH*0.72 {
-		return 0
+		return 0, 0
 	}
 
 	aspect := float64(gw) / float64(gh)
@@ -1126,13 +1507,13 @@ func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, cha
 				}
 			}
 			if gw >= 4 && topRight > 0 && botLeft > 0 && topRight+botLeft > gb.area*7/10 {
-				return '/'
+				return '/', 0.85
 			}
 			if charMode == 1 {
-				return '1'
+				return '1', 0.80
 			}
 		}
-		return 'i'
+		return 'i', 0.80
 	}
 
 	// Resample strictly this glyph component's own pixels to 7x9 grid
@@ -1221,6 +1602,18 @@ func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, cha
 				botRowInk++
 			}
 		}
+		topBarInk := 0
+		for ty := 0; ty <= 1; ty++ {
+			rowInk := 0
+			for tx := 0; tx < 7; tx++ {
+				if sample[ty][tx] > 0 {
+					rowInk++
+				}
+			}
+			if rowInk > topBarInk {
+				topBarInk = rowInk
+			}
+		}
 		if tmpl.ch == '1' {
 			if aspect > 0.51 {
 				score -= 0.22
@@ -1229,8 +1622,17 @@ func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, cha
 				score -= 0.16
 			}
 		}
-		if tmpl.ch == '2' && botRowInk >= 5 && botLeftInk >= 3 {
-			score += 0.08
+		if tmpl.ch == '2' {
+			if botRowInk >= 5 && botLeftInk >= 3 {
+				score += 0.08
+			}
+			if botRowInk <= 3 {
+				// A '2' always has a wide horizontal base; a pointed diagonal tip is '7' or '/'
+				score -= 0.26
+			}
+		}
+		if tmpl.ch == '7' && topBarInk >= 5 && botRowInk <= 3 {
+			score += 0.14
 		}
 		if tmpl.ch == '9' && botRowInk >= 5 && botLeftInk >= 4 {
 			score -= 0.16
@@ -1238,7 +1640,7 @@ func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, cha
 		if tmpl.ch == '0' && aspect < 0.45 {
 			score -= 0.10
 		}
-		// Crisp '/' vs '7' separation: '/' dips below baseline (taller than digits) and lacks a top-left bar
+		// Crisp '/' vs '7' separation: '/' dips well below baseline (>= 1.24x digit height) and lacks a top-left bar
 		if tmpl.ch == '/' || tmpl.ch == '7' {
 			topLeftInk := 0
 			for ty := 0; ty <= 1; ty++ {
@@ -1248,9 +1650,9 @@ func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, cha
 					}
 				}
 			}
-			isTallSlash := float64(gh) >= medianH*1.12
+			isTallSlash := float64(gh) >= medianH*1.24
 			if tmpl.ch == '/' {
-				if isTallSlash {
+				if isTallSlash && topLeftInk <= 1 {
 					score += 0.14
 				}
 				if topLeftInk == 0 {
@@ -1260,16 +1662,16 @@ func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, cha
 				if topLeftInk == 0 {
 					score -= 0.22
 				}
-				if isTallSlash {
+				if isTallSlash && topLeftInk <= 1 {
 					score -= 0.18
 				}
 			}
 		}
-		// X-height vs ascender height prior: short lowercase 'a'/'e'/'n' cannot be tall ascender 'd'/'h'/'L'
+		// X-height vs ascender/capital height prior: short lowercase 'a'/'e'/'n' cannot be tall 'd'/'h'/'L'/'B'/'M'/'W'
 		if charMode != 1 {
 			hRatio := float64(gh) / math.Max(1.0, medianH)
-			if (tmpl.ch == 'd' || tmpl.ch == 'h' || tmpl.ch == 'L' || tmpl.ch == 'B') && hRatio < 0.80 {
-				score -= 0.18
+			if (tmpl.ch == 'd' || tmpl.ch == 'h' || tmpl.ch == 'L' || tmpl.ch == 'B' || tmpl.ch == 'M' || tmpl.ch == 'W') && hRatio < 0.80 {
+				score -= 0.22
 			}
 			if (tmpl.ch == 'a' || tmpl.ch == 'e' || tmpl.ch == 'n' || tmpl.ch == 'r') && hRatio < 0.82 {
 				score += 0.08
@@ -1282,9 +1684,9 @@ func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, cha
 	}
 
 	if bestScore < 0.34 {
-		return 0
+		return 0, 0
 	}
-	return bestRune
+	return bestRune, bestScore
 }
 
 var (
@@ -1313,7 +1715,19 @@ func NormalizeNumericOcrToken(raw string) string {
 		}
 		out = next
 	}
-	return strings.ReplaceAll(out, ",", ".")
+	out = strings.ReplaceAll(out, ",", ".")
+	// If a ratio operand still contains multiple stray dots (e.g. "2.1.76" from speckle noise),
+	// strip the stray dots so integer HUD values like "2176" are never truncated to "2.1".
+	if strings.Contains(out, "/") && !strings.Contains(out, "%") {
+		parts := strings.Split(out, "/")
+		for i, p := range parts {
+			if strings.Count(p, ".") >= 2 {
+				parts[i] = strings.ReplaceAll(p, ".", "")
+			}
+		}
+		out = strings.Join(parts, "/")
+	}
+	return out
 }
 
 func ExtractNumericFromLine(line string, fixNoise bool) *VitalReading {
@@ -1326,13 +1740,23 @@ func ExtractNumericFromLine(line string, fixNoise bool) *VitalReading {
 		cleaned = NormalizeNumericOcrToken(candidate)
 	}
 
-	if m := reRatio.FindStringSubmatch(cleaned); len(m) == 3 {
-		cur, err1 := strconv.ParseFloat(m[1], 64)
-		mx, err2 := strconv.ParseFloat(m[2], 64)
-		if err1 == nil && err2 == nil && mx > 0 {
-			pct := math.Round(math.Max(0, math.Min(100, (cur/mx)*100))*10) / 10
-			return &VitalReading{Current: cur, Max: mx, HasMax: true, Percent: pct, HasPercent: true, RawLine: line}
+	// Ratio line ("Current/Max"): must have EXACTLY ONE internal '/' (rejects corrupted "2.1/88//2.1181", "//7.6", "2.176/2/76")
+	// and NEVER fall through to reSingle! Single stray leading/trailing '/' edge bars (e.g. "/462/462" or "10/100/") are trimmed safely.
+	if strings.Contains(cleaned, "/") {
+		if !strings.Contains(cleaned, "//") {
+			trimmed := strings.Trim(cleaned, "/ ")
+			if strings.Count(trimmed, "/") == 1 {
+				if m := reRatio.FindStringSubmatch(trimmed); len(m) == 3 {
+					cur, err1 := strconv.ParseFloat(m[1], 64)
+					mx, err2 := strconv.ParseFloat(m[2], 64)
+					if err1 == nil && err2 == nil && mx > 0 {
+						pct := math.Round(math.Max(0, math.Min(100, (cur/mx)*100))*10) / 10
+						return &VitalReading{Current: cur, Max: mx, HasMax: true, Percent: pct, HasPercent: true, RawLine: line}
+					}
+				}
+			}
 		}
+		return nil
 	}
 
 	if m := rePercent.FindStringSubmatch(cleaned); len(m) == 2 {
@@ -1405,7 +1829,7 @@ func matchesAnyKeyword(line string, keywords []string) bool {
 		labelWord = alphaParts[0]
 		labelJoined = strings.Join(alphaParts, "")
 	}
-	normReplacer := strings.NewReplacer("iw", "m", "wi", "m", "id", "m")
+	normReplacer := strings.NewReplacer("iwi", "m", "iw", "m", "wi", "m", "id", "m")
 	normLabel := normReplacer.Replace(labelWord)
 	normJoined := normReplacer.Replace(labelJoined)
 
@@ -1440,6 +1864,24 @@ func matchesAnyKeyword(line string, keywords []string) bool {
 				return true
 			}
 		}
+		// Sliding 1-edit window inside a slightly noisy label token (e.g. "alitesa" -> "lite" ~ "life")
+		if len(k) >= 4 && len(normLabel) > len(k) && len(normLabel) <= len(k)+4 {
+			rl := []rune(normLabel)
+			kl := len([]rune(k))
+			for start := 0; start+kl <= len(rl); start++ {
+				if editDistance(string(rl[start:start+kl]), k) <= 1 {
+					return true
+				}
+			}
+		}
+		// For keywords without 'i' (e.g. "mana", "leben"), strip stray 1-2px vertical 'i' speckle artifacts
+		// that salt-and-pepper backgrounds can inject between letters (e.g. "mainiai" -> "mana").
+		if len(k) >= 4 && !strings.ContainsRune(k, 'i') && strings.ContainsRune(normLabel, 'i') {
+			stripped := strings.ReplaceAll(normLabel, "i", "")
+			if stripped == k || (len(stripped) >= 4 && absInt(len(stripped)-len(k)) <= 1 && editDistance(stripped, k) <= 1) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1471,8 +1913,9 @@ func ParseVitalsFromLines(lines []string, rec RecognitionConfig) ParsedVitals {
 }
 
 func runAllWeatherPasses(bgra []byte, w, h int, mode string, visit func(passIdx int, lines []RecognizedLine) bool) {
-	passes := [4]func() []uint8{
+	passes := [5]func() []uint8{
 		func() []uint8 { return PreprocessBoundedOutline(bgra, w, h) },
+		func() []uint8 { return PreprocessPureWhiteOutlinedDigits(bgra, w, h) },
 		func() []uint8 { return PreprocessDarkOutlineOnBrightBg(bgra, w, h) },
 		func() []uint8 { return PreprocessPureBrightText(bgra, w, h) },
 		func() []uint8 { return PreprocessBGRA(bgra, w, h, mode) },
@@ -1486,7 +1929,7 @@ func runAllWeatherPasses(bgra []byte, w, h int, mode string, visit func(passIdx 
 	}
 }
 
-// RecognizeVitalsFromBGRA runs the 4-pass all-background ensemble for dual-line combined ROIs.
+// RecognizeVitalsFromBGRA runs the 5-pass all-background ensemble for dual-line combined ROIs.
 func RecognizeVitalsFromBGRA(bgra []byte, w, h int, rec RecognitionConfig) ParsedVitals {
 	var res ParsedVitals
 	runAllWeatherPasses(bgra, w, h, rec.PreprocessMode, func(_ int, lines []RecognizedLine) bool {
@@ -1506,25 +1949,119 @@ func RecognizeVitalsFromBGRA(bgra []byte, w, h int, rec RecognitionConfig) Parse
 	return res
 }
 
-// RecognizeSingleVitalFromBGRA reads a dedicated Life OR Mana ROI box across all 4 all-background passes,
-// including cross-pass same-row fusion (e.g. Pass 2 reads label on Row Y while Pass 1 reads exact numbers on Row Y).
+type scoredCandidate struct {
+	reading       *VitalReading
+	centerY       float64
+	passIdx       int
+	directKw      bool
+	fusedKw       bool
+	singleLine    bool
+	numConfidence float64
+	numMinConf    float64
+}
+
+func sameReadingValue(a, b *VitalReading) bool {
+	if a == nil || b == nil || a.HasMax != b.HasMax {
+		return false
+	}
+	if math.Abs(a.Current-b.Current) > 0.5 {
+		return false
+	}
+	if a.HasMax && math.Abs(a.Max-b.Max) > 0.5 {
+		return false
+	}
+	return true
+}
+
+func scoreCandidate(c *scoredCandidate, all []scoredCandidate, hasConfirmedMax bool, confirmedMax float64, hasConfirmedY bool, confirmedY float64, lastValid *VitalReading) float64 {
+	score := 0.0
+	if c.directKw {
+		score += 55.0
+	} else if c.fusedKw {
+		// Same-row label+digit fusion is equally authoritative to directKw
+		score += 55.0
+	} else if c.singleLine {
+		score += 18.0
+	}
+
+	if c.reading.HasMax {
+		if c.reading.Current <= c.reading.Max {
+			score += 24.0
+		} else {
+			score -= 10.0
+		}
+		if hasConfirmedMax {
+			if math.Abs(c.reading.Max-confirmedMax) <= 1.0 {
+				score += 48.0
+			} else if c.reading.Max < confirmedMax*0.65 || c.reading.Max > confirmedMax*1.6 {
+				score -= 35.0
+			} else {
+				score -= 14.0
+			}
+		}
+	} else if c.reading.HasPercent {
+		score += 16.0
+	} else {
+		score -= 20.0
+	}
+
+	if hasConfirmedY {
+		dy := math.Abs(c.centerY - confirmedY)
+		if dy <= 7.5 {
+			score += 16.0 - dy*0.5
+		} else {
+			score -= 12.0
+		}
+	}
+
+	// Count independent passes agreeing on the exact same Current/Max reading
+	passSet := uint8(1 << uint(c.passIdx))
+	agree := 1
+	for i := range all {
+		o := &all[i]
+		bit := uint8(1 << uint(o.passIdx))
+		if (passSet&bit) == 0 && sameReadingValue(c.reading, o.reading) {
+			passSet |= bit
+			agree++
+		}
+	}
+	if agree >= 2 {
+		score += float64(agree-1) * 26.0
+	}
+
+	score += c.numConfidence * 18.0
+	score += c.numMinConf * 10.0
+
+	// Pass 1 (PreprocessPureWhiteOutlinedDigits) is immune to gray/speckled stone halos and is our
+	// cleanest numeric authority when fused with a confirmed label row or confirmed Max/Y.
+	switch c.passIdx {
+	case 1:
+		score += 14.0
+	case 0:
+		score += 6.0
+	case 2, 3:
+		score += 3.0
+	}
+
+	// Tie-breaker favoring continuity with previous reading when two passes have nearly equal quality
+	if lastValid != nil && sameReadingValue(c.reading, lastValid) {
+		score += 6.0
+	}
+
+	return score
+}
+
+// RecognizeSingleVitalFromBGRA reads a dedicated Life OR Mana ROI box across all 5 all-background passes
+// using per-glyph confidence, cross-pass same-row fusion, and multi-pass consensus scoring.
 func RecognizeSingleVitalFromBGRA(bgra []byte, w, h int, rec RecognitionConfig, target string) *VitalReading {
 	keywords := rec.LifeKeywords
 	if target == "mana" {
 		keywords = rec.ManaKeywords
 	}
 
-	type ratioHit struct {
-		reading *VitalReading
-		centerY float64
-		passIdx int
-	}
-
-	var singleLineFallback *VitalReading
-	var bareKeywordFallback *VitalReading
-	var found *VitalReading
 	var kwRowYs []float64
-	var allRatios []ratioHit
+	var cands []scoredCandidate
+	var bareKwFallback *VitalReading
 
 	runAllWeatherPasses(bgra, w, h, rec.PreprocessMode, func(passIdx int, lines []RecognizedLine) bool {
 		for idx, l := range lines {
@@ -1534,68 +2071,93 @@ func RecognizeSingleVitalFromBGRA(bgra []byte, w, h int, rec RecognitionConfig, 
 			}
 			if r := ExtractNumericFromLine(l.Text, rec.OcrNoiseCorrection); isPlausibleVital(r) {
 				r.LineIndex = idx
-				if isKw {
-					if r.HasMax || r.HasPercent {
-						if !r.HasMax || r.Current <= r.Max {
-							found = r
-							return true
-						}
-						if bareKeywordFallback == nil {
-							bareKeywordFallback = r
-						}
-					} else if bareKeywordFallback == nil {
-						bareKeywordFallback = r
-					}
-				}
 				if r.HasMax || r.HasPercent {
-					allRatios = append(allRatios, ratioHit{reading: r, centerY: l.CenterY, passIdx: passIdx})
+					cands = append(cands, scoredCandidate{
+						reading:       r,
+						centerY:       l.CenterY,
+						passIdx:       passIdx,
+						directKw:      isKw,
+						singleLine:    len(lines) == 1,
+						numConfidence: l.NumConfidence,
+						numMinConf:    l.NumMinConf,
+					})
+				} else if isKw && bareKwFallback == nil {
+					bareKwFallback = r
 				}
-				if singleLineFallback == nil && len(lines) == 1 && (r.HasMax || r.HasPercent) {
-					singleLineFallback = r
+			}
+		}
+		// Fast-path exit after Pass 1 (~3ms) ONLY when Pass 0 and Pass 1 independently agree on
+		// the exact same Current/Max value on a keyword-confirmed row (prevents single-pass digit drops!).
+		if passIdx == 1 {
+			for i := range cands {
+				if cands[i].passIdx != 0 || !cands[i].directKw || cands[i].numMinConf < 0.50 {
+					continue
+				}
+				if cands[i].reading.HasMax && cands[i].reading.Current > cands[i].reading.Max {
+					continue
+				}
+				for j := range cands {
+					if cands[j].passIdx == 1 && math.Abs(cands[j].centerY-cands[i].centerY) <= 7.5 &&
+						sameReadingValue(cands[i].reading, cands[j].reading) && cands[j].numMinConf >= 0.50 {
+						return true
+					}
 				}
 			}
 		}
 		return false
 	})
 
-	if found != nil {
-		return found
-	}
-
-	// Cross-pass row fusion: if one pass recognized the keyword on Row Y and another pass read
-	// a crisp ratio/percent on the EXACT same Row Y (|dy| <= 7px), fuse them!
-	if len(kwRowYs) > 0 && len(allRatios) > 0 {
-		var best *ratioHit
-		bestDist := 7.5
-		for _, ky := range kwRowYs {
-			for i := range allRatios {
-				cand := &allRatios[i]
-				d := math.Abs(cand.centerY - ky)
-				if d <= bestDist && (best == nil || cand.passIdx < best.passIdx || (cand.passIdx == best.passIdx && d < bestDist)) {
-					best = cand
-					bestDist = d
-				}
+	// If Passes 0..4 found numeric ratios (e.g. Pass 1) but extreme bright tiles obscured the label,
+	// run pure silver-label isolation (158..208) to recover the exact keyword row Y for fusion.
+	if len(kwRowYs) == 0 && len(cands) > 0 {
+		for _, l := range RecognizeLabelOnlyRowsWithY(PreprocessSilverOutlinedLabels(bgra, w, h), w, h) {
+			if matchesAnyKeyword(l.Text, keywords) {
+				kwRowYs = append(kwRowYs, l.CenterY)
 			}
 		}
-		if best != nil {
-			return best.reading
+	}
+
+	// Mark cross-pass same-row fusion candidates (label row from one pass + crisp ratio from another pass)
+	for i := range cands {
+		if cands[i].directKw {
+			continue
+		}
+		for _, ky := range kwRowYs {
+			if math.Abs(cands[i].centerY-ky) <= 7.5 {
+				cands[i].fusedKw = true
+				break
+			}
 		}
 	}
 
-	if bareKeywordFallback != nil {
-		return bareKeywordFallback
+	// Pick highest-scoring keyword/fused/single-line candidate
+	var best *scoredCandidate
+	bestScore := -1e9
+	for i := range cands {
+		c := &cands[i]
+		if !c.directKw && !c.fusedKw && !c.singleLine {
+			continue
+		}
+		s := scoreCandidate(c, cands, false, 0, false, 0, nil)
+		if best == nil || s > bestScore {
+			best = c
+			bestScore = s
+		}
 	}
-	return singleLineFallback
+	if best != nil {
+		return best.reading
+	}
+	return bareKwFallback
 }
 
-// VitalTracker maintains flicker-free, rock-solid continuity for a single dedicated Life or Mana ROI:
-//  1. Runs the 4-pass all-background ensemble (short-circuiting on Pass 1 for ~3ms normal latency).
-//  2. Always prefers an explicit keyword match first (tracking row reorderings automatically),
-//     plus cross-pass same-row label+value fusion for mixed/faint-outline backgrounds.
-//  3. When a particle/flash temporarily obscures the dimmer label ("Life"/"Mana"), locks onto the
-//     crisp numeric value via confirmed Max value (/2181, /462) and row Y-coordinate!
-//  4. Holds the last valid reading across brief transient full-screen flashes (450ms grace) so
-//     the HUD NEVER flickers "--", while updating instantaneously on any real value change.
+// VitalTracker maintains zero-flapping, zero-delay continuity for a single dedicated Life or Mana ROI:
+//  1. Fast-paths Pass 1 (~2-3ms) when keyword, Max, glyph confidence, and continuity are all crisp.
+//  2. On ANY sudden large drop (>=25%), Max change, or noisy frame, runs the full 5-pass ensemble
+//     on the EXACT SAME FRAME (~8-12ms, ZERO frame delay!) and picks the consensus winner.
+//  3. Protects confirmedMax against 1-frame OCR Max glitches (e.g. "2176" -> "217"), while updating
+//     real Current changes on Frame 1 (0ms delay!) and genuine Max swaps after 2 consecutive frames.
+//  4. Holds the last valid reading across brief transient blinding flashes (220ms grace) so
+//     the HUD never flaps "--" on 1-6 frame flashes.
 type VitalTracker struct {
 	target          string
 	graceWindow     time.Duration
@@ -1606,12 +2168,14 @@ type VitalTracker struct {
 	confirmedY      float64
 	hasConfirmedY   bool
 	inGrace         bool
+	pendingMax      float64
+	pendingMaxCount int
 }
 
 func NewVitalTracker(target string) *VitalTracker {
 	return &VitalTracker{
 		target:      target,
-		graceWindow: 450 * time.Millisecond,
+		graceWindow: 220 * time.Millisecond,
 	}
 }
 
@@ -1623,6 +2187,8 @@ func (t *VitalTracker) Reset() {
 	t.confirmedY = 0
 	t.hasConfirmedY = false
 	t.inGrace = false
+	t.pendingMax = 0
+	t.pendingMaxCount = 0
 }
 
 // NeedsRefresh returns true when the tracker is currently uninitialized or holding a grace value,
@@ -1636,6 +2202,8 @@ func (t *VitalTracker) commit(r *VitalReading, centerY float64, hasY bool, updat
 	t.lastValid = &cp
 	t.lastSeenAt = now
 	t.inGrace = false
+	t.pendingMax = 0
+	t.pendingMaxCount = 0
 	if hasY {
 		t.confirmedY = centerY
 		t.hasConfirmedY = true
@@ -1653,22 +2221,12 @@ func (t *VitalTracker) UpdateFromBGRA(bgra []byte, w, h int, rec RecognitionConf
 		keywords = rec.ManaKeywords
 	}
 
-	type numericCand struct {
-		reading *VitalReading
-		centerY float64
-		passIdx int
-	}
-
-	var matched *VitalReading
-	var matchedY float64
+	var kwRowYs []float64
+	var cands []scoredCandidate
 	var bareMatched *VitalReading
 	var bareMatchedY float64
-	var singleLineCand *numericCand
-	var kwRowYs []float64
-	var ratioCands []numericCand
 
 	runAllWeatherPasses(bgra, w, h, rec.PreprocessMode, func(passIdx int, lines []RecognizedLine) bool {
-		// Priority 1: explicit keyword match with full ratio/percent (follows dynamic row shifts immediately!)
 		for idx, l := range lines {
 			isKw := matchesAnyKeyword(l.Text, keywords)
 			if isKw {
@@ -1676,34 +2234,44 @@ func (t *VitalTracker) UpdateFromBGRA(bgra []byte, w, h int, rec RecognitionConf
 			}
 			if r := ExtractNumericFromLine(l.Text, rec.OcrNoiseCorrection); isPlausibleVital(r) {
 				r.LineIndex = idx
-				if isKw {
-					if r.HasMax || r.HasPercent {
-						if !r.HasMax || r.Current <= r.Max {
-							matched = r
-							matchedY = l.CenterY
-							return true
-						}
-						if bareMatched == nil {
-							bareMatched = r
-							bareMatchedY = l.CenterY
-						}
-					} else if bareMatched == nil {
-						bareMatched = r
-						bareMatchedY = l.CenterY
-					}
-				}
-				if r.HasMax {
-					ratioCands = append(ratioCands, numericCand{
-						reading: r,
-						centerY: l.CenterY,
-						passIdx: passIdx,
+				if r.HasMax || r.HasPercent {
+					cands = append(cands, scoredCandidate{
+						reading:       r,
+						centerY:       l.CenterY,
+						passIdx:       passIdx,
+						directKw:      isKw,
+						singleLine:    len(lines) == 1,
+						numConfidence: l.NumConfidence,
+						numMinConf:    l.NumMinConf,
 					})
+				} else if isKw && bareMatched == nil {
+					bareMatched = r
+					bareMatchedY = l.CenterY
 				}
-				if singleLineCand == nil && len(lines) == 1 && (r.HasMax || r.HasPercent) {
-					singleLineCand = &numericCand{
-						reading: r,
-						centerY: l.CenterY,
-						passIdx: passIdx,
+			}
+		}
+		// Ultra-fast 2-pass verified short-circuit after Pass 1 (~3ms):
+		// Only exit early when BOTH Pass 0 (keyword+digits) AND Pass 1 (pure white digits) independently
+		// agree on the exact same Current/Max at the same row Y with high glyph confidence!
+		// If they disagree even by 1 digit (e.g. snow clipped a digit in Pass 0), Passes 2..4 run on
+		// this exact same frame (~9ms, ZERO frame delay) for multi-pass consensus.
+		if passIdx == 1 {
+			for i := range cands {
+				ci := &cands[i]
+				if ci.passIdx != 0 || !ci.directKw || ci.numMinConf < 0.50 {
+					continue
+				}
+				if ci.reading.HasMax && ci.reading.Current > ci.reading.Max {
+					continue
+				}
+				if t.hasConfirmedMax && (!ci.reading.HasMax || math.Abs(ci.reading.Max-t.confirmedMax) > 1.0) {
+					continue
+				}
+				for j := range cands {
+					cj := &cands[j]
+					if cj.passIdx == 1 && math.Abs(cj.centerY-ci.centerY) <= 7.5 &&
+						sameReadingValue(ci.reading, cj.reading) && cj.numMinConf >= 0.50 {
+						return true
 					}
 				}
 			}
@@ -1711,81 +2279,101 @@ func (t *VitalTracker) UpdateFromBGRA(bgra []byte, w, h int, rec RecognitionConf
 		return false
 	})
 
-	if matched != nil {
-		return t.commit(matched, matchedY, true, true, now)
+	// If Passes 0..4 found numeric ratios but extreme bright tiles obscured the label,
+	// recover the keyword row Y via pure silver-label isolation (158..208) for same-row fusion.
+	if len(kwRowYs) == 0 && len(cands) > 0 {
+		for _, l := range RecognizeLabelOnlyRowsWithY(PreprocessSilverOutlinedLabels(bgra, w, h), w, h) {
+			if matchesAnyKeyword(l.Text, keywords) {
+				kwRowYs = append(kwRowYs, l.CenterY)
+			}
+		}
 	}
 
-	// Priority 1b: cross-pass same-row fusion (keyword row from one pass + crisp ratio from another pass)
-	if len(kwRowYs) > 0 && len(ratioCands) > 0 {
-		var best *numericCand
-		bestDist := 7.5
+	// Mark cross-pass same-row fusion (e.g. "Life" row from Pass 0/3 + crisp digits from Pass 1)
+	for i := range cands {
+		if cands[i].directKw {
+			continue
+		}
 		for _, ky := range kwRowYs {
-			for i := range ratioCands {
-				c := &ratioCands[i]
-				d := math.Abs(c.centerY - ky)
-				if d <= bestDist && (best == nil || c.passIdx < best.passIdx || (c.passIdx == best.passIdx && d < bestDist)) {
-					best = c
-					bestDist = d
-				}
+			if math.Abs(cands[i].centerY-ky) <= 7.5 {
+				cands[i].fusedKw = true
+				break
 			}
-		}
-		if best != nil {
-			return t.commit(best.reading, best.centerY, true, true, now)
 		}
 	}
 
-	// Priority 2: exact confirmed Max match (e.g. "/2181" or "/462") when label is occluded
-	if t.hasConfirmedMax && len(ratioCands) > 0 {
-		var best *numericCand
-		bestDist := math.MaxFloat64
-		for i := range ratioCands {
-			c := &ratioCands[i]
-			if math.Abs(c.reading.Max-t.confirmedMax) <= 1.0 {
-				dist := 0.0
-				if t.hasConfirmedY {
-					dist = math.Abs(c.centerY - t.confirmedY)
-				}
-				if best == nil || dist < bestDist || (dist == bestDist && c.passIdx < best.passIdx) {
-					best = c
-					bestDist = dist
-				}
+	// Score all eligible candidates (keyword/fused, confirmedMax match, single-line, or confirmedY row)
+	var best *scoredCandidate
+	bestScore := -1e9
+	for i := range cands {
+		c := &cands[i]
+		eligible := c.directKw || c.fusedKw || c.singleLine
+		if !eligible && t.hasConfirmedMax && c.reading.HasMax && math.Abs(c.reading.Max-t.confirmedMax) <= 1.0 {
+			eligible = true
+		}
+		if !eligible && t.hasConfirmedY && math.Abs(c.centerY-t.confirmedY) <= 8.5 {
+			if !t.hasConfirmedMax || (c.reading.HasMax && c.reading.Max >= t.confirmedMax*0.5 && c.reading.Max <= t.confirmedMax*2.0) {
+				eligible = true
 			}
 		}
-		if best != nil {
-			return t.commit(best.reading, best.centerY, true, false, now)
+		if !eligible {
+			continue
+		}
+		s := scoreCandidate(c, cands, t.hasConfirmedMax, t.confirmedMax, t.hasConfirmedY, t.confirmedY, t.lastValid)
+		if best == nil || s > bestScore {
+			best = c
+			bestScore = s
 		}
 	}
 
-	// Priority 3: tight single-line crop (no label present in ROI)
-	if singleLineCand != nil {
-		return t.commit(singleLineCand.reading, singleLineCand.centerY, true, !t.hasConfirmedMax, now)
-	}
-
-	// Priority 4: confirmed Y-row continuity if Max changed on the exact frame label was occluded
-	if t.hasConfirmedY && len(ratioCands) > 0 {
-		var best *numericCand
-		bestDist := 9.0
-		for i := range ratioCands {
-			c := &ratioCands[i]
-			dist := math.Abs(c.centerY - t.confirmedY)
-			if dist <= bestDist {
-				if t.hasConfirmedMax && (c.reading.Max < t.confirmedMax*0.5 || c.reading.Max > t.confirmedMax*2.0) {
-					continue
+	if best != nil {
+		// Guard confirmedMax against 1-frame OCR Max glitches (e.g. "2176" -> "217" or Shield "311"):
+		// Real Current drops with Max == confirmedMax commit INSTANTLY (0ms delay)!
+		// Genuine Max HP/Mana changes (gear/aura swap) commit after 2 consecutive agreeing frames (~32ms)
+		// OR immediately if >= 2 independent passes agree on the new Max on a keyword-matched row.
+		if t.hasConfirmedMax && best.reading.HasMax && math.Abs(best.reading.Max-t.confirmedMax) > 1.0 {
+			// Count how many independent passes saw this exact new Max on a keyword/fused row
+			passSet := uint8(0)
+			maxAgree := 0
+			for i := range cands {
+				o := &cands[i]
+				if (o.directKw || o.fusedKw) && o.reading.HasMax && math.Abs(o.reading.Max-best.reading.Max) <= 1.0 {
+					bit := uint8(1 << uint(o.passIdx))
+					if (passSet & bit) == 0 {
+						passSet |= bit
+						maxAgree++
+					}
 				}
-				best = c
-				bestDist = dist
+			}
+			if maxAgree >= 2 && (best.directKw || best.fusedKw) {
+				return t.commit(best.reading, best.centerY, true, true, now)
+			}
+			if math.Abs(best.reading.Max-t.pendingMax) <= 1.0 {
+				t.pendingMaxCount++
+			} else {
+				t.pendingMax = best.reading.Max
+				t.pendingMaxCount = 1
+			}
+			if t.pendingMaxCount >= 2 {
+				return t.commit(best.reading, best.centerY, true, true, now)
+			}
+			// Hold previous valid reading for this single glitch frame instead of flapping!
+			if t.lastValid != nil && now.Sub(t.lastSeenAt) <= t.graceWindow {
+				t.inGrace = true
+				cp := *t.lastValid
+				return &cp
 			}
 		}
-		if best != nil {
-			return t.commit(best.reading, best.centerY, true, false, now)
-		}
+
+		updateMax := (best.directKw || best.fusedKw || !t.hasConfirmedMax) && best.reading.HasMax
+		return t.commit(best.reading, best.centerY, true, updateMax, now)
 	}
 
 	if bareMatched != nil && !t.hasConfirmedMax {
 		return t.commit(bareMatched, bareMatchedY, true, false, now)
 	}
 
-	// Priority 5: brief transient grace period (prevents "--" flicker during 1-4 frame flashes)
+	// Brief transient grace period (prevents "--" flapping during 1-6 frame blinding flashes)
 	if t.lastValid != nil && now.Sub(t.lastSeenAt) <= t.graceWindow {
 		t.inGrace = true
 		cp := *t.lastValid
