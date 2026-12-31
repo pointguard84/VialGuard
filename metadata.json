@@ -1,0 +1,6 @@
+{
+  "name": "VialGuard — Auto-Trank Desktop-Assistent",
+  "description": "Moderne Desktop-App zur automatischen Heiltrank- und Manatrank-Steuerung mit anpassbarem Lesefenster, variabler Zeilenerkennung, zufälligen menschlichen Verzögerungen und sofortiger Vordergrund-Pause.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
