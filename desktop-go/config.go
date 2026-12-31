@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	AppVersion           = "1.1.0"
+	AppVersion           = "1.2.0"
 	AutoRandomDelayMs    = 100
 	EmbeddedConfigMagic  = "VIALGUARD_CFG_V1" // 16 bytes
 	EmbeddedConfigFooter = "VGCFGEND"         // 8 bytes
@@ -272,6 +272,7 @@ func LoadConfig() AppConfig {
 		cfg := DefaultConfig()
 		if json.Unmarshal(raw, &cfg) == nil {
 			normalizeConfig(&cfg)
+			cfg.Updater.CurrentVersion = AppVersion
 			return cfg
 		}
 	}

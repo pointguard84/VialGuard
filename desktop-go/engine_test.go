@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"testing"
+	"time"
 )
 
 func buildPatchedDummyExe(t *testing.T, cfg AppConfig) []byte {
@@ -54,6 +55,69 @@ func loadPNGAsBGRA(t *testing.T, path string) ([]byte, int, int) {
 	return buf, w, h
 }
 
+// compositeRealHudOntoBg extracts the actual outlined HUD glyphs (interior + real 1-2px dark outline)
+// from a real game screenshot and composites them cleanly onto any synthetic background function.
+func compositeRealHudOntoBg(srcBGRA []byte, w, h int, bgAt func(x, y int) (r, g, b byte)) []byte {
+	baseMask := PreprocessBoundedOutline(srcBGRA, w, h)
+	_, cleanGlyphs := extractComponentsAndCleanBin(baseMask, w, h)
+
+	// Dilate kept glyph mask by 2px, keeping glyph interior AND genuine dark outline pixels (luma <= 125),
+	// without dragging stray bright gray stone pixels from the original background.
+	hudMask := make([]uint8, w*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if cleanGlyphs[y*w+x] == 0 {
+				continue
+			}
+			hudMask[y*w+x] = 1
+			for dy := -2; dy <= 2; dy++ {
+				ny := y + dy
+				if ny < 0 || ny >= h {
+					continue
+				}
+				for dx := -2; dx <= 2; dx++ {
+					nx := x + dx
+					if nx < 0 || nx >= w {
+						continue
+					}
+					nIdx := ny*w + nx
+					if cleanGlyphs[nIdx] == 1 {
+						hudMask[nIdx] = 1
+						continue
+					}
+					off := nIdx * 4
+					luma := 0.2126*float64(srcBGRA[off+2]) + 0.7152*float64(srcBGRA[off+1]) + 0.0722*float64(srcBGRA[off])
+					if absInt(dx) <= 1 && absInt(dy) <= 1 {
+						// Always keep the immediate 1px anti-aliased outline ring intact
+						hudMask[nIdx] = 1
+					} else if luma <= 95.0 {
+						// Keep genuine 2nd-pixel dark outline, never 165-luma stone background
+						hudMask[nIdx] = 1
+					}
+				}
+			}
+		}
+	}
+
+	out := make([]byte, len(srcBGRA))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			off := idx * 4
+			if hudMask[idx] == 1 {
+				copy(out[off:off+4], srcBGRA[off:off+4])
+			} else {
+				r, g, b := bgAt(x, y)
+				out[off] = b
+				out[off+1] = g
+				out[off+2] = r
+				out[off+3] = 255
+			}
+		}
+	}
+	return out
+}
+
 func TestRealGameScreenshotsLifeAndMana(t *testing.T) {
 	rec := DefaultConfig().Recognition
 
@@ -75,6 +139,136 @@ func TestRealGameScreenshotsLifeAndMana(t *testing.T) {
 	mana := RecognizeSingleVitalFromBGRA(manaBGRA, mw, mh, rec, "mana")
 	if mana == nil || mana.Current != 462 || mana.Max != 462 {
 		t.Fatalf("expected Mana 462/462 from real game screenshot, got %+v (lines=%#v)", mana, manaLines)
+	}
+}
+
+func TestAllBackgroundsStressLifeAndMana(t *testing.T) {
+	rec := DefaultConfig().Recognition
+	lifeOrig, lw, lh := loadPNGAsBGRA(t, "../public/assets/aistudio/image_164fb27b.png")
+	manaOrig, mw, mh := loadPNGAsBGRA(t, "../public/assets/aistudio/image_c4785f61.png")
+
+	scenarios := []struct {
+		name string
+		bg   func(x, y int) (r, g, b byte)
+	}{
+		{"pure_white_snow", func(x, y int) (byte, byte, byte) { return 255, 255, 255 }},
+		{"bright_yellow_flash", func(x, y int) (byte, byte, byte) { return 255, 245, 184 }},
+		{"pitch_black_dungeon", func(x, y int) (byte, byte, byte) { return 6, 8, 12 }},
+		{"bright_red_fire", func(x, y int) (byte, byte, byte) { return 220, 38, 38 }},
+		{"bright_cyan_ice", func(x, y int) (byte, byte, byte) { return 103, 232, 249 }},
+		{"half_black_half_white", func(x, y int) (byte, byte, byte) {
+			if x < 140 {
+				return 8, 10, 14
+			}
+			return 255, 255, 255
+		}},
+		{"bw_vertical_stripes", func(x, y int) (byte, byte, byte) {
+			if (x/24)%2 == 0 {
+				return 12, 14, 18
+			}
+			return 248, 248, 248
+		}},
+	}
+
+	start := time.Now()
+	for _, sc := range scenarios {
+		lifeFrame := compositeRealHudOntoBg(lifeOrig, lw, lh, sc.bg)
+		life := RecognizeSingleVitalFromBGRA(lifeFrame, lw, lh, rec, "life")
+		if life == nil || life.Current != 2181 || life.Max != 2181 {
+			l1 := RecognizeLinesFromBinary(PreprocessBoundedOutline(lifeFrame, lw, lh), lw, lh)
+			l2 := RecognizeLinesFromBinary(PreprocessDarkOutlineOnBrightBg(lifeFrame, lw, lh), lw, lh)
+			l3 := RecognizeLinesFromBinary(PreprocessPureBrightText(lifeFrame, lw, lh), lw, lh)
+			t.Fatalf("[%s] expected Life 2181/2181, got %+v (p1=%#v p2=%#v p3=%#v)", sc.name, life, l1, l2, l3)
+		}
+
+		manaFrame := compositeRealHudOntoBg(manaOrig, mw, mh, sc.bg)
+		mana := RecognizeSingleVitalFromBGRA(manaFrame, mw, mh, rec, "mana")
+		if mana == nil || mana.Current != 462 || mana.Max != 462 {
+			m1 := RecognizeLinesFromBinary(PreprocessBoundedOutline(manaFrame, mw, mh), mw, mh)
+			m2 := RecognizeLinesFromBinary(PreprocessDarkOutlineOnBrightBg(manaFrame, mw, mh), mw, mh)
+			m3 := RecognizeLinesFromBinary(PreprocessPureBrightText(manaFrame, mw, mh), mw, mh)
+			t.Fatalf("[%s] expected Mana 462/462, got %+v (p1=%#v p2=%#v p3=%#v)", sc.name, mana, m1, m2, m3)
+		}
+	}
+	avgMs := float64(time.Since(start).Milliseconds()) / float64(len(scenarios)*2)
+	t.Logf("All %d extreme background scenarios PASSED for both Life & Mana (avg %.2f ms/frame)", len(scenarios), avgMs)
+}
+
+func TestFaintOutlineOnWhiteAndAdditiveBloom(t *testing.T) {
+	rec := DefaultConfig().Recognition
+	lifeOrig, lw, lh := loadPNGAsBGRA(t, "../public/assets/aistudio/image_164fb27b.png")
+
+	// 1. Pure white background with lightened/faint gray outline (dark outline lifted by +55 to mid-gray ~65..135)
+	faintWhite := compositeRealHudOntoBg(lifeOrig, lw, lh, func(x, y int) (byte, byte, byte) { return 252, 252, 252 })
+	for i := 0; i+3 < len(faintWhite); i += 4 {
+		b, g, r := int(faintWhite[i]), int(faintWhite[i+1]), int(faintWhite[i+2])
+		if r < 90 && g < 90 && b < 90 {
+			faintWhite[i] = byte(minInt(255, b+55))
+			faintWhite[i+1] = byte(minInt(255, g+55))
+			faintWhite[i+2] = byte(minInt(255, r+55))
+		}
+	}
+	if r := RecognizeSingleVitalFromBGRA(faintWhite, lw, lh, rec, "life"); r == nil || r.Current != 2181 || r.Max != 2181 {
+		l1 := RecognizeLinesFromBinary(PreprocessBoundedOutline(faintWhite, lw, lh), lw, lh)
+		l2 := RecognizeLinesFromBinary(PreprocessDarkOutlineOnBrightBg(faintWhite, lw, lh), lw, lh)
+		l3 := RecognizeLinesFromBinary(PreprocessPureBrightText(faintWhite, lw, lh), lw, lh)
+		t.Fatalf("[faint_outline_white] expected Life 2181/2181, got %+v (p1=%#v p2=%#v p3=%#v)", r, l1, l2, l3)
+	}
+
+	// 2. Additive blue spell bloom over dark background (outline washed out to mid-blue luma ~100)
+	bloomFrame := compositeRealHudOntoBg(lifeOrig, lw, lh, func(x, y int) (byte, byte, byte) { return 30, 55, 115 })
+	for i := 0; i+3 < len(bloomFrame); i += 4 {
+		bloomFrame[i] = byte(minInt(255, int(bloomFrame[i])+70))
+		bloomFrame[i+1] = byte(minInt(255, int(bloomFrame[i+1])+45))
+		bloomFrame[i+2] = byte(minInt(255, int(bloomFrame[i+2])+30))
+	}
+	if r := RecognizeSingleVitalFromBGRA(bloomFrame, lw, lh, rec, "life"); r == nil || r.Current != 2181 || r.Max != 2181 {
+		l1 := RecognizeLinesFromBinary(PreprocessBoundedOutline(bloomFrame, lw, lh), lw, lh)
+		l2 := RecognizeLinesFromBinary(PreprocessDarkOutlineOnBrightBg(bloomFrame, lw, lh), lw, lh)
+		l3 := RecognizeLinesFromBinary(PreprocessPureBrightText(bloomFrame, lw, lh), lw, lh)
+		t.Fatalf("[additive_spell_bloom] expected Life 2181/2181, got %+v (p1=%#v p2=%#v p3=%#v)", r, l1, l2, l3)
+	}
+}
+
+func TestVitalTrackerNoFlickerAndOccludedLabel(t *testing.T) {
+	rec := DefaultConfig().Recognition
+	lifeOrig, lw, lh := loadPNGAsBGRA(t, "../public/assets/aistudio/image_164fb27b.png")
+	tracker := NewVitalTracker("life")
+	t0 := time.Now()
+
+	// Frame 1: normal read locks confirmedMax=2181 & confirmedY
+	r1 := tracker.UpdateFromBGRA(lifeOrig, lw, lh, rec, t0)
+	if r1 == nil || r1.Current != 2181 || r1.Max != 2181 {
+		t.Fatalf("Frame 1 expected 2181/2181, got %+v", r1)
+	}
+
+	// Frame 2: bright white spell particle completely covers the word "Life" (x < 92, y < 75) on pure white bg
+	occluded := compositeRealHudOntoBg(lifeOrig, lw, lh, func(x, y int) (byte, byte, byte) { return 255, 255, 255 })
+	for y := 0; y < minInt(75, lh); y++ {
+		for x := 0; x < minInt(92, lw); x++ {
+			off := (y*lw + x) * 4
+			occluded[off], occluded[off+1], occluded[off+2], occluded[off+3] = 255, 255, 255, 255
+		}
+	}
+	r2 := tracker.UpdateFromBGRA(occluded, lw, lh, rec, t0.Add(30*time.Millisecond))
+	if r2 == nil || r2.Current != 2181 || r2.Max != 2181 || tracker.inGrace {
+		t.Fatalf("Frame 2 (occluded 'Life' label) expected direct Max/Y-locked 2181/2181 without grace, got %+v (inGrace=%v)", r2, tracker.inGrace)
+	}
+
+	// Frame 3: 100% solid white blinding flash for 150ms -> ZERO "--" flicker!
+	solidWhite := make([]byte, len(lifeOrig))
+	for i := range solidWhite {
+		solidWhite[i] = 255
+	}
+	r3 := tracker.UpdateFromBGRA(solidWhite, lw, lh, rec, t0.Add(180*time.Millisecond))
+	if r3 == nil || r3.Current != 2181 || !tracker.inGrace {
+		t.Fatalf("Frame 3 (brief 150ms blinding flash) expected grace hold 2181/2181, got %+v (inGrace=%v)", r3, tracker.inGrace)
+	}
+
+	// Frame 4: prolonged unreadable solid white (> 450ms grace) -> cleanly clears to nil ("--")
+	r4 := tracker.UpdateFromBGRA(solidWhite, lw, lh, rec, t0.Add(700*time.Millisecond))
+	if r4 != nil {
+		t.Fatalf("Frame 4 (sustained >450ms blank) expected nil, got %+v", r4)
 	}
 }
 

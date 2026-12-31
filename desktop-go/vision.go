@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type VitalReading struct {
@@ -21,6 +22,11 @@ type VitalReading struct {
 type ParsedVitals struct {
 	Life *VitalReading
 	Mana *VitalReading
+}
+
+type RecognizedLine struct {
+	Text    string
+	CenterY float64
 }
 
 // ComputeRegionDiffScore calculates mean absolute BGR difference (0..255) on a 4-byte BGRA frame.
@@ -51,9 +57,188 @@ func ComputeRegionDiffScore(prevBGRA, currBGRA []byte) float64 {
 	return float64(sum) / float64(pixels*3)
 }
 
-// PreprocessOutlinedText isolates white/silver HUD glyphs that have a 1-2px dark outline
-// on ANY background — including bright speckled stone, snow, lava, or dark dungeons.
-func PreprocessOutlinedText(bgra []byte, w, h int) []uint8 {
+func buildIntIntegral(mask []uint8, w, h int) []int {
+	stride := w + 1
+	ii := make([]int, stride*(h+1))
+	for y := 0; y < h; y++ {
+		s := 0
+		rowOff := y * w
+		prevRow := y * stride
+		currRow := (y + 1) * stride
+		for x := 0; x < w; x++ {
+			s += int(mask[rowOff+x])
+			ii[currRow+x+1] = ii[prevRow+x+1] + s
+		}
+	}
+	return ii
+}
+
+func boxSumInt(ii []int, w, h, x, y, r int) int {
+	stride := w + 1
+	x0, y0 := maxInt(0, x-r), maxInt(0, y-r)
+	x1, y1 := minInt(w-1, x+r), minInt(h-1, y+r)
+	return ii[(y1+1)*stride+(x1+1)] - ii[y0*stride+(x1+1)] - ii[(y1+1)*stride+x0] + ii[y0*stride+x0]
+}
+
+func buildLocalMax3(luma []float64, w, h int) []float64 {
+	out := make([]float64, w*h)
+	for y := 0; y < h; y++ {
+		y0, y1 := maxInt(0, y-1), minInt(h-1, y+1)
+		for x := 0; x < w; x++ {
+			x0, x1 := maxInt(0, x-1), minInt(w-1, x+1)
+			m := 0.0
+			for ny := y0; ny <= y1; ny++ {
+				row := ny * w
+				for nx := x0; nx <= x1; nx++ {
+					if v := luma[row+nx]; v > m {
+						m = v
+					}
+				}
+			}
+			out[y*w+x] = m
+		}
+	}
+	return out
+}
+
+// floodOutsideBright marks open bright background pixels (and inter-letter bright gaps)
+// via a 4-connected BFS that stops dead at ANY dark outline pixel OR anti-aliased outline corner
+// (measured via localMax3 - luma), guaranteeing thin strokes like '1' and '/' are never leaked into.
+func floodOutsideBright(barrier []uint8, intBarrier []int, luma, localMax3 []float64, w, h int, minSeedLuma, minFlowLuma, edgeDrop float64) []uint8 {
+	outside := make([]uint8, w*h)
+	queue := make([]int, 0, w*h/4)
+
+	canFlow := func(x, y int) bool {
+		idx := y*w + x
+		if barrier[idx] != 0 || luma[idx] < minFlowLuma {
+			return false
+		}
+		if localMax3[idx]-luma[idx] >= edgeDrop {
+			return false
+		}
+		return true
+	}
+
+	// Seed 1: clearly open bright regions (zero barrier pixels in 9x9 box)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			if luma[idx] >= minSeedLuma && canFlow(x, y) && boxSumInt(intBarrier, w, h, x, y, 4) == 0 {
+				outside[idx] = 1
+				queue = append(queue, idx)
+			}
+		}
+	}
+
+	// Seed 2: clean bright ROI border pixels (handles tightly cropped ROIs on white backgrounds)
+	seedBorder := func(x, y int) {
+		idx := y*w + x
+		if outside[idx] == 0 && luma[idx] >= minSeedLuma && canFlow(x, y) && boxSumInt(intBarrier, w, h, x, y, 1) == 0 {
+			outside[idx] = 1
+			queue = append(queue, idx)
+		}
+	}
+	for x := 0; x < w; x++ {
+		seedBorder(x, 0)
+		if h > 1 {
+			seedBorder(x, h-1)
+		}
+	}
+	for y := 1; y < h-1; y++ {
+		seedBorder(0, y)
+		if w > 1 {
+			seedBorder(w-1, y)
+		}
+	}
+
+	// 4-connected BFS prevents leaking diagonally through 1px anti-aliased outline corners
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		cy, cx := cur/w, cur%w
+
+		if cx > 0 {
+			n := cur - 1
+			if outside[n] == 0 && canFlow(cx-1, cy) {
+				outside[n] = 1
+				queue = append(queue, n)
+			}
+		}
+		if cx+1 < w {
+			n := cur + 1
+			if outside[n] == 0 && canFlow(cx+1, cy) {
+				outside[n] = 1
+				queue = append(queue, n)
+			}
+		}
+		if cy > 0 {
+			n := cur - w
+			if outside[n] == 0 && canFlow(cx, cy-1) {
+				outside[n] = 1
+				queue = append(queue, n)
+			}
+		}
+		if cy+1 < h {
+			n := cur + w
+			if outside[n] == 0 && canFlow(cx, cy+1) {
+				outside[n] = 1
+				queue = append(queue, n)
+			}
+		}
+	}
+
+	return outside
+}
+
+// isBoundedBetweenWalls returns true if (x, y) is strictly sandwiched between two opposing wall
+// pixels along horizontal, vertical, or either diagonal axis within maxSpan without hitting outsideBg.
+func isBoundedBetweenWalls(wall, outside []uint8, w, h, x, y, maxSpan int) bool {
+	dirs := [4][2]int{{1, 0}, {0, 1}, {1, 1}, {1, -1}}
+	for _, d := range dirs {
+		dx, dy := d[0], d[1]
+		dNeg := 0
+		for s := 1; s <= maxSpan; s++ {
+			nx, ny := x-dx*s, y-dy*s
+			if nx < 0 || nx >= w || ny < 0 || ny >= h {
+				break
+			}
+			nIdx := ny*w + nx
+			if outside[nIdx] != 0 {
+				break
+			}
+			if wall[nIdx] != 0 {
+				dNeg = s
+				break
+			}
+		}
+		if dNeg == 0 {
+			continue
+		}
+		dPos := 0
+		for s := 1; s <= maxSpan; s++ {
+			nx, ny := x+dx*s, y+dy*s
+			if nx < 0 || nx >= w || ny < 0 || ny >= h {
+				break
+			}
+			nIdx := ny*w + nx
+			if outside[nIdx] != 0 {
+				break
+			}
+			if wall[nIdx] != 0 {
+				dPos = s
+				break
+			}
+		}
+		if dPos > 0 && dNeg+dPos <= maxSpan+2 {
+			return true
+		}
+	}
+	return false
+}
+
+// PreprocessBoundedOutline (Pass 1) isolates outlined white/silver HUD glyphs on ANY background:
+// pure white snow/flash, bright yellow, pitch-black dungeon, speckled stone, colored fire/ice,
+// and even half-black / half-white split backgrounds — with zero bright-background flooding!
+func PreprocessBoundedOutline(bgra []byte, w, h int) []uint8 {
 	out := make([]uint8, w*h)
 	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
 		return out
@@ -61,8 +246,9 @@ func PreprocessOutlinedText(bgra []byte, w, h int) []uint8 {
 
 	luma := make([]float64, w*h)
 	sat := make([]float64, w*h)
-	dark70 := make([]int, w*h)
-	dark45 := make([]int, w*h)
+	darkBarrier := make([]uint8, w*h)
+	darkWall := make([]uint8, w*h)
+	darkTight := make([]uint8, w*h)
 
 	for idx := 0; idx < w*h; idx++ {
 		off := idx * 4
@@ -76,68 +262,75 @@ func PreprocessOutlinedText(bgra []byte, w, h int) []uint8 {
 		if maxC > 0 {
 			sat[idx] = (maxC - minC) / maxC
 		}
+		if y <= 115.0 {
+			darkBarrier[idx] = 1
+		}
 		if y <= 70.0 {
-			dark70[idx] = 1
+			darkWall[idx] = 1
 		}
 		if y <= 45.0 {
-			dark45[idx] = 1
+			darkTight[idx] = 1
 		}
 	}
 
-	// Build 2D integral images for O(1) 5x5 dark-outline checks
-	stride := w + 1
-	int70 := make([]int, stride*(h+1))
-	int45 := make([]int, stride*(h+1))
-	for y := 0; y < h; y++ {
-		s70, s45 := 0, 0
-		for x := 0; x < w; x++ {
-			s70 += dark70[y*w+x]
-			s45 += dark45[y*w+x]
-			int70[(y+1)*stride+(x+1)] = int70[y*stride+(x+1)] + s70
-			int45[(y+1)*stride+(x+1)] = int45[y*stride+(x+1)] + s45
+	localMax3 := buildLocalMax3(luma, w, h)
+	intBarrier := buildIntIntegral(darkBarrier, w, h)
+	intWall := buildIntIntegral(darkWall, w, h)
+	intTight := buildIntIntegral(darkTight, w, h)
+	// Watertight bright-background flood: only flows over genuinely bright background (>= 182),
+	// stopping dead at any dark outline OR anti-aliased edge drop >= 24.
+	outsideBright := floodOutsideBright(darkBarrier, intBarrier, luma, localMax3, w, h, 185.0, 168.0, 24.0)
+	brightBgCount := 0
+	for _, v := range outsideBright {
+		if v != 0 {
+			brightBgCount++
 		}
 	}
-	boxSum := func(ii []int, x, y, r int) int {
-		x0, y0 := maxInt(0, x-r), maxInt(0, y-r)
-		x1, y1 := minInt(w-1, x+r), minInt(h-1, y+r)
-		return ii[(y1+1)*stride+(x1+1)] - ii[y0*stride+(x1+1)] - ii[(y1+1)*stride+x0] + ii[y0*stride+x0]
-	}
+	hasBrightBg := brightBgCount > (w*h)/8
 
-	// Pass 1: High-confidence pure-white digit/value seeds + crisp black-outlined silver label cores
-	whiteQueue := make([]int, 0, 1024)
+	// Select glyph strokes strictly sealed behind dark outline walls (never outside bright background!)
+	seedQueue := make([]int, 0, 1024)
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			idx := y*w + x
+			if outsideBright[idx] != 0 || darkWall[idx] != 0 {
+				continue
+			}
 			l := luma[idx]
 			s := sat[idx]
-			if s > 0.22 {
+			if s > 0.24 || l < 152.0 {
 				continue
 			}
 
-			// Pure bright white glyph interior (numbers like 2.181/2.181, 462/462)
-			if l >= 210.0 && boxSum(int70, x, y, 2) >= 1 {
+			// Bright white digit interior (e.g. 2.181/2.181, 462/462)
+			if l >= 205.0 && s <= 0.22 && boxSumInt(intWall, w, h, x, y, 2) >= 1 {
 				out[idx] = 1
-				whiteQueue = append(whiteQueue, idx)
+				seedQueue = append(seedQueue, idx)
 				continue
 			}
 
-			// Silver/light-gray outlined label interior (Life, Mana, Shield, Ward, Spirit)
-			// Requires tight dark black outline (<=45) within 2px on both sides (left+right or top+bottom)
-			if l >= 166.0 && s <= 0.16 && boxSum(int45, x, y, 2) >= 3 {
-				hasL := (x >= 1 && dark45[idx-1] == 1) || (x >= 2 && dark45[idx-2] == 1)
-				hasR := (x+1 < w && dark45[idx+1] == 1) || (x+2 < w && dark45[idx+2] == 1)
-				hasU := (y >= 1 && dark45[idx-w] == 1) || (y >= 2 && dark45[idx-2*w] == 1)
-				hasD := (y+1 < h && dark45[idx+w] == 1) || (y+2 < h && dark45[idx+2*w] == 1)
-				if (hasL && hasR) || (hasU && hasD) || (boxSum(int45, x, y, 2) >= 5) {
+			// Silver/light-gray outlined label interior (e.g. Life, Mana, Shield, Ward, Spirit)
+			if l >= 164.0 && s <= 0.16 && boxSumInt(intTight, w, h, x, y, 2) >= 3 {
+				hasL := (x >= 1 && darkTight[idx-1] == 1) || (x >= 2 && darkTight[idx-2] == 1)
+				hasR := (x+1 < w && darkTight[idx+1] == 1) || (x+2 < w && darkTight[idx+2] == 1)
+				hasU := (y >= 1 && darkTight[idx-w] == 1) || (y >= 2 && darkTight[idx-2*w] == 1)
+				hasD := (y+1 < h && darkTight[idx+w] == 1) || (y+2 < h && darkTight[idx+2*w] == 1)
+				if (hasL && hasR) || (hasU && hasD) || (boxSumInt(intTight, w, h, x, y, 2) >= 5) {
 					out[idx] = 1
+					continue
 				}
+			}
+
+			// Faint-outlined silver label on bright background (darkBarrier <= 115, strictly silver luma 162..198)
+			if hasBrightBg && l >= 162.0 && l <= 198.0 && s <= 0.14 && boxSumInt(intBarrier, w, h, x, y, 2) >= 3 && isBoundedBetweenWalls(darkBarrier, outsideBright, w, h, x, y, 5) {
+				out[idx] = 1
 			}
 		}
 	}
 
-	// Pass 2a: Hysteresis growth from pure-white digit seeds across 1px anti-aliased strokes
-	for head := 0; head < len(whiteQueue); head++ {
-		cur := whiteQueue[head]
+	// Safe interior hysteresis growth strictly inside non-outside, non-wall bright strokes
+	for head := 0; head < len(seedQueue); head++ {
+		cur := seedQueue[head]
 		cy, cx := cur/w, cur%w
 		for dy := -1; dy <= 1; dy++ {
 			ny := cy + dy
@@ -153,24 +346,24 @@ func PreprocessOutlinedText(bgra []byte, w, h int) []uint8 {
 					continue
 				}
 				nIdx := ny*w + nx
-				if out[nIdx] != 0 {
+				if out[nIdx] != 0 || outsideBright[nIdx] != 0 || darkWall[nIdx] != 0 {
 					continue
 				}
-				if luma[nIdx] >= 184.0 && sat[nIdx] <= 0.20 && boxSum(int70, nx, ny, 2) >= 2 {
+				if luma[nIdx] >= 182.0 && sat[nIdx] <= 0.22 && boxSumInt(intWall, w, h, nx, ny, 2) >= 2 {
 					out[nIdx] = 1
-					whiteQueue = append(whiteQueue, nIdx)
+					seedQueue = append(seedQueue, nIdx)
 				}
 			}
 		}
 	}
 
-	// Pass 2b: Outline-safe 1px gap closing strictly inside glyph strokes (never crosses dark outline <= 55)
+	// Outline-safe 1px gap closing strictly inside sealed glyph strokes
 	closed := make([]uint8, w*h)
 	copy(closed, out)
 	for y := 1; y < h-1; y++ {
 		for x := 1; x < w-1; x++ {
 			idx := y*w + x
-			if out[idx] != 0 || luma[idx] < 142.0 || sat[idx] > 0.20 {
+			if out[idx] != 0 || outsideBright[idx] != 0 || darkWall[idx] != 0 || luma[idx] < 140.0 || sat[idx] > 0.20 {
 				continue
 			}
 			if (out[idx-1] == 1 && out[idx+1] == 1) || (out[idx-w] == 1 && out[idx+w] == 1) {
@@ -182,7 +375,152 @@ func PreprocessOutlinedText(bgra []byte, w, h int) []uint8 {
 	return closed
 }
 
-// PreprocessBGRA produces a binary foreground mask (1 = glyph ink, 0 = background)
+// PreprocessOutlinedText delegates to PreprocessBoundedOutline for backward compatibility.
+func PreprocessOutlinedText(bgra []byte, w, h int) []uint8 {
+	return PreprocessBoundedOutline(bgra, w, h)
+}
+
+// PreprocessDarkOutlineOnBrightBg (Pass 2) uses adaptive negative-contrast dark outlines
+// (always visible on bright snow, white flashes, yellow/cyan/colored bright spells) to isolate
+// glyph interiors even when the outline is faint/anti-aliased or the glyph fill is dimmed/tinted.
+func PreprocessDarkOutlineOnBrightBg(bgra []byte, w, h int) []uint8 {
+	out := make([]uint8, w*h)
+	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
+		return out
+	}
+
+	luma := make([]float64, w*h)
+	for idx := 0; idx < w*h; idx++ {
+		off := idx * 4
+		b := float64(bgra[off])
+		g := float64(bgra[off+1])
+		r := float64(bgra[off+2])
+		luma[idx] = 0.2126*r + 0.7152*g + 0.0722*b
+	}
+
+	stride := w + 1
+	integral := make([]float64, stride*(h+1))
+	for y := 0; y < h; y++ {
+		var rowSum float64
+		for x := 0; x < w; x++ {
+			rowSum += luma[y*w+x]
+			integral[(y+1)*stride+(x+1)] = integral[y*stride+(x+1)] + rowSum
+		}
+	}
+
+	darkEdge := make([]uint8, w*h)
+	radius := 7
+	for y := 0; y < h; y++ {
+		y0 := maxInt(0, y-radius)
+		y1 := minInt(h-1, y+radius)
+		for x := 0; x < w; x++ {
+			x0 := maxInt(0, x-radius)
+			x1 := minInt(w-1, x+radius)
+			area := float64((x1 - x0 + 1) * (y1 - y0 + 1))
+			localMean := (integral[(y1+1)*stride+(x1+1)] -
+				integral[y0*stride+(x1+1)] -
+				integral[(y1+1)*stride+x0] +
+				integral[y0*stride+x0]) / area
+
+			idx := y*w + x
+			l := luma[idx]
+			if l <= 68.0 || (l <= 145.0 && l <= localMean-32.0) {
+				darkEdge[idx] = 1
+			}
+		}
+	}
+
+	localMax3 := buildLocalMax3(luma, w, h)
+	intEdge := buildIntIntegral(darkEdge, w, h)
+	outsideBright := floodOutsideBright(darkEdge, intEdge, luma, localMax3, w, h, 185.0, 175.0, 20.0)
+
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			if outsideBright[idx] != 0 || darkEdge[idx] != 0 || luma[idx] < 135.0 {
+				continue
+			}
+			if isBoundedBetweenWalls(darkEdge, outsideBright, w, h, x, y, 7) {
+				out[idx] = 1
+			}
+		}
+	}
+
+	closed := make([]uint8, w*h)
+	copy(closed, out)
+	for y := 1; y < h-1; y++ {
+		for x := 1; x < w-1; x++ {
+			idx := y*w + x
+			if out[idx] != 0 || outsideBright[idx] != 0 || darkEdge[idx] != 0 || luma[idx] < 120.0 {
+				continue
+			}
+			if (out[idx-1] == 1 && out[idx+1] == 1) || (out[idx-w] == 1 && out[idx+w] == 1) {
+				closed[idx] = 1
+			}
+		}
+	}
+	return closed
+}
+
+// PreprocessPureBrightText (Pass 3) isolates bright neutral HUD text directly against dark,
+// colored (red fire, green poison, blue mana), or additive-bloom backgrounds where dark outlines
+// may blend into the background or be washed out by glow.
+func PreprocessPureBrightText(bgra []byte, w, h int) []uint8 {
+	out := make([]uint8, w*h)
+	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
+		return out
+	}
+
+	luma := make([]float64, w*h)
+	sat := make([]float64, w*h)
+	for idx := 0; idx < w*h; idx++ {
+		off := idx * 4
+		b := float64(bgra[off])
+		g := float64(bgra[off+1])
+		r := float64(bgra[off+2])
+		luma[idx] = 0.2126*r + 0.7152*g + 0.0722*b
+		maxC := math.Max(r, math.Max(g, b))
+		minC := math.Min(r, math.Min(g, b))
+		if maxC > 0 {
+			sat[idx] = (maxC - minC) / maxC
+		}
+	}
+
+	stride := w + 1
+	integral := make([]float64, stride*(h+1))
+	for y := 0; y < h; y++ {
+		var rowSum float64
+		for x := 0; x < w; x++ {
+			rowSum += luma[y*w+x]
+			integral[(y+1)*stride+(x+1)] = integral[y*stride+(x+1)] + rowSum
+		}
+	}
+
+	radius := 8
+	for y := 0; y < h; y++ {
+		y0 := maxInt(0, y-radius)
+		y1 := minInt(h-1, y+radius)
+		for x := 0; x < w; x++ {
+			x0 := maxInt(0, x-radius)
+			x1 := minInt(w-1, x+radius)
+			area := float64((x1 - x0 + 1) * (y1 - y0 + 1))
+			localMean := (integral[(y1+1)*stride+(x1+1)] -
+				integral[y0*stride+(x1+1)] -
+				integral[(y1+1)*stride+x0] +
+				integral[y0*stride+x0]) / area
+
+			idx := y*w + x
+			l := luma[idx]
+			s := sat[idx]
+			if (s <= 0.34 && l >= 152.0 && l >= localMean+24.0) || (s <= 0.24 && l >= 212.0 && localMean <= 185.0) {
+				out[idx] = 1
+			}
+		}
+	}
+	return out
+}
+
+// PreprocessBGRA (Pass 4) produces a binary foreground mask (1 = glyph ink, 0 = background)
 // using Rec.709 luminance + O(1) integral-image local adaptive contrast thresholding.
 func PreprocessBGRA(bgra []byte, w, h int, mode string) []uint8 {
 	out := make([]uint8, w*h)
@@ -337,6 +675,7 @@ var hudTemplates = []glyphTemplate{
 }
 
 type glyphBox struct {
+	id             int
 	x0, y0, x1, y1 int
 	area           int
 }
@@ -345,19 +684,24 @@ func (g glyphBox) width() int  { return g.x1 - g.x0 + 1 }
 func (g glyphBox) height() int { return g.y1 - g.y0 + 1 }
 func (g glyphBox) cy() float64 { return float64(g.y0+g.y1) / 2.0 }
 
-// extractComponents finds 8-connected foreground components and merges split i-dots or splits wide touched pairs.
-func extractComponents(bin []uint8, w, h int) []glyphBox {
-	visited := make([]uint8, w*h)
+// extractComponentsAndCompMap finds 8-connected foreground components, merges split i-dots
+// (remapping their component ID to the parent stem), suppresses trapped counter-holes and
+// concave-mouth pockets on bright/striped backgrounds, and returns the exact component-ID map.
+func extractComponentsAndCompMap(bin []uint8, w, h int) ([]glyphBox, []int) {
+	compMap := make([]int, w*h)
 	queue := make([]int, 0, 256)
 	var comps []glyphBox
+	nextID := 1
 
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			idx := y*w + x
-			if bin[idx] == 0 || visited[idx] != 0 {
+			if bin[idx] == 0 || compMap[idx] != 0 {
 				continue
 			}
-			visited[idx] = 1
+			id := nextID
+			nextID++
+			compMap[idx] = id
 			queue = queue[:0]
 			queue = append(queue, idx)
 			minX, maxX, minY, maxY := x, x, y, y
@@ -394,8 +738,8 @@ func extractComponents(bin []uint8, w, h int) []glyphBox {
 							continue
 						}
 						nIdx := ny*w + nx
-						if bin[nIdx] > 0 && visited[nIdx] == 0 {
-							visited[nIdx] = 1
+						if bin[nIdx] > 0 && compMap[nIdx] == 0 {
+							compMap[nIdx] = id
 							queue = append(queue, nIdx)
 						}
 					}
@@ -404,14 +748,13 @@ func extractComponents(bin []uint8, w, h int) []glyphBox {
 
 			bw := maxX - minX + 1
 			bh := maxY - minY + 1
-			// Keep real glyphs AND small punctuation dots (e.g., thousands separator "." or "i" dot)
 			if area >= 3 && bh <= h-2 && bw <= w/2 {
-				comps = append(comps, glyphBox{x0: minX, y0: minY, x1: maxX, y1: maxY, area: area})
+				comps = append(comps, glyphBox{id: id, x0: minX, y0: minY, x1: maxX, y1: maxY, area: area})
 			}
 		}
 	}
 
-	// Filter out tiny isolated stone-speckle noise & micro-slivers
+	// Filter out tiny isolated speckle noise & micro-slivers
 	var realGlyphs []glyphBox
 	var smallDots []glyphBox
 	for _, c := range comps {
@@ -424,8 +767,43 @@ func extractComponents(bin []uint8, w, h int) []glyphBox {
 		}
 	}
 
+	// Suppress counter-holes and concave-mouth pockets enclosed inside another real glyph's bounding box
+	// (e.g. white background trapped inside closed loops of 0/4/6/8/9/a/e or concave mouth of 2/3/5 on stripes!)
+	remapID := make([]int, nextID)
+	var nonHoleGlyphs []glyphBox
+	for i, c := range realGlyphs {
+		isHole := false
+		for j, o := range realGlyphs {
+			if i == j {
+				continue
+			}
+			strictlyInside := c.x0 > o.x0 && c.x1 < o.x1 && c.y0 > o.y0 && c.y1 < o.y1 && o.area >= c.area
+			concavePocket := c.x0 >= o.x0 && c.x1 <= o.x1 && c.y0 >= o.y0 && c.y1 <= o.y1 && o.area > c.area*2 && c.height() < o.height()-2
+			if strictlyInside || concavePocket {
+				isHole = true
+				break
+			}
+		}
+		if !isHole {
+			nonHoleGlyphs = append(nonHoleGlyphs, c)
+			remapID[c.id] = c.id
+		}
+	}
+	realGlyphs = nonHoleGlyphs
+
 	// Merge i-dots sitting directly above a narrow vertical stem, and keep non-overlapping baseline dots
 	for _, dot := range smallDots {
+		insideLoop := false
+		for _, g := range realGlyphs {
+			if dot.x0 >= g.x0 && dot.x1 <= g.x1 && dot.y0 >= g.y0 && dot.y1 <= g.y1 {
+				insideLoop = true
+				break
+			}
+		}
+		if insideLoop {
+			continue
+		}
+
 		merged := false
 		dotCx := float64(dot.x0+dot.x1) / 2.0
 		for i := range realGlyphs {
@@ -439,12 +817,12 @@ func extractComponents(bin []uint8, w, h int) []glyphBox {
 					g.x1 = dot.x1
 				}
 				g.area += dot.area
+				remapID[dot.id] = g.id
 				merged = true
 				break
 			}
 		}
 		if !merged {
-			// Must sit strictly BETWEEN two real glyphs (not overlapping any glyph's X span)
 			overlapsGlyph := false
 			nearLeft, nearRight := false, false
 			for _, g := range realGlyphs {
@@ -464,20 +842,39 @@ func extractComponents(bin []uint8, w, h int) []glyphBox {
 				}
 			}
 			if !overlapsGlyph && nearLeft && nearRight {
+				remapID[dot.id] = dot.id
 				realGlyphs = append(realGlyphs, dot)
 			}
 		}
 	}
 
-	return realGlyphs
+	// Apply remap (erasing dropped noise & trapped holes to 0 while merging i-dots onto stem ID)
+	for idx, id := range compMap {
+		if id > 0 {
+			compMap[idx] = remapID[id]
+		}
+	}
+
+	return realGlyphs, compMap
+}
+
+// extractComponentsAndCleanBin kept as a helper returning a binary mask of kept glyph pixels.
+func extractComponentsAndCleanBin(bin []uint8, w, h int) ([]glyphBox, []uint8) {
+	glyphs, compMap := extractComponentsAndCompMap(bin, w, h)
+	cleanBin := make([]uint8, w*h)
+	for idx, id := range compMap {
+		if id > 0 {
+			cleanBin[idx] = 1
+		}
+	}
+	return glyphs, cleanBin
 }
 
 // splitTouchedGlyph recursively splits overly wide merged glyphs (e.g. "28" touching by 1px) at their vertical valley.
-func splitTouchedGlyph(bin []uint8, imgW int, g glyphBox, medianH float64) []glyphBox {
-	if float64(g.width()) <= float64(g.height())*1.25 || g.width() < 14 {
+func splitTouchedGlyph(compMap []int, imgW int, g glyphBox, medianH float64) []glyphBox {
+	if float64(g.width()) <= float64(g.height())*1.38 || g.width() < 16 {
 		return []glyphBox{g}
 	}
-	// Search middle 50% of width for minimum column ink count
 	startX := g.x0 + g.width()/4
 	endX := g.x1 - g.width()/4
 	bestX := -1
@@ -485,7 +882,7 @@ func splitTouchedGlyph(bin []uint8, imgW int, g glyphBox, medianH float64) []gly
 	for x := startX; x <= endX; x++ {
 		ink := 0
 		for y := g.y0; y <= g.y1; y++ {
-			if bin[y*imgW+x] > 0 {
+			if compMap[y*imgW+x] == g.id {
 				ink++
 			}
 		}
@@ -494,17 +891,17 @@ func splitTouchedGlyph(bin []uint8, imgW int, g glyphBox, medianH float64) []gly
 			bestX = x
 		}
 	}
-	if bestX <= g.x0+2 || bestX >= g.x1-2 || float64(bestInk) > float64(g.height())*0.35 {
+	if bestX <= g.x0+2 || bestX >= g.x1-2 || float64(bestInk) > float64(g.height())*0.24 {
 		return []glyphBox{g}
 	}
-	left := trimBox(bin, imgW, g.x0, g.y0, bestX-1, g.y1)
-	right := trimBox(bin, imgW, bestX+1, g.y0, g.x1, g.y1)
+	left := trimBoxComp(compMap, imgW, g.id, g.x0, g.y0, bestX-1, g.y1)
+	right := trimBoxComp(compMap, imgW, g.id, bestX+1, g.y0, g.x1, g.y1)
 	var res []glyphBox
 	if left.area >= 4 {
-		res = append(res, splitTouchedGlyph(bin, imgW, left, medianH)...)
+		res = append(res, splitTouchedGlyph(compMap, imgW, left, medianH)...)
 	}
 	if right.area >= 4 {
-		res = append(res, splitTouchedGlyph(bin, imgW, right, medianH)...)
+		res = append(res, splitTouchedGlyph(compMap, imgW, right, medianH)...)
 	}
 	if len(res) == 0 {
 		return []glyphBox{g}
@@ -512,12 +909,12 @@ func splitTouchedGlyph(bin []uint8, imgW int, g glyphBox, medianH float64) []gly
 	return res
 }
 
-func trimBox(bin []uint8, imgW, x0, y0, x1, y1 int) glyphBox {
+func trimBoxComp(compMap []int, imgW, id, x0, y0, x1, y1 int) glyphBox {
 	minX, maxX, minY, maxY := x1, x0, y1, y0
 	area := 0
 	for y := y0; y <= y1; y++ {
 		for x := x0; x <= x1; x++ {
-			if bin[y*imgW+x] > 0 {
+			if compMap[y*imgW+x] == id {
 				if x < minX {
 					minX = x
 				}
@@ -537,22 +934,32 @@ func trimBox(bin []uint8, imgW, x0, y0, x1, y1 int) glyphBox {
 	if area == 0 {
 		return glyphBox{}
 	}
-	return glyphBox{x0: minX, y0: minY, x1: maxX, y1: maxY, area: area}
+	return glyphBox{id: id, x0: minX, y0: minY, x1: maxX, y1: maxY, area: area}
 }
 
-// RecognizeLinesFromBinary clusters connected components into horizontal text rows
-// (independent of vertical line order) and classifies each glyph.
-func RecognizeLinesFromBinary(bin []uint8, w, h int) []string {
+func classifyWord(compMap []int, w int, word []glyphBox, medianH float64, charMode int) string {
+	var sb strings.Builder
+	for _, gb := range word {
+		ch := classifyGlyphBox(compMap, w, gb, medianH, charMode)
+		if ch != 0 {
+			sb.WriteRune(ch)
+		}
+	}
+	return sb.String()
+}
+
+// RecognizeLinesWithYFromBinary clusters connected components into horizontal text rows
+// (independent of vertical line order) and returns each recognized line together with its vertical center.
+func RecognizeLinesWithYFromBinary(bin []uint8, w, h int) []RecognizedLine {
 	if w <= 0 || h <= 0 || len(bin) < w*h {
 		return nil
 	}
 
-	rawComps := extractComponents(bin, w, h)
+	rawComps, compMap := extractComponentsAndCompMap(bin, w, h)
 	if len(rawComps) == 0 {
 		return nil
 	}
 
-	// Estimate median character height for robust row grouping and wide-glyph splitting
 	heights := make([]int, 0, len(rawComps))
 	for _, c := range rawComps {
 		if c.height() >= 7 {
@@ -567,10 +974,9 @@ func RecognizeLinesFromBinary(bin []uint8, w, h int) []string {
 
 	var comps []glyphBox
 	for _, c := range rawComps {
-		comps = append(comps, splitTouchedGlyph(bin, w, c, medianH)...)
+		comps = append(comps, splitTouchedGlyph(compMap, w, c, medianH)...)
 	}
 
-	// Sort by vertical center and cluster into text rows
 	sort.Slice(comps, func(i, j int) bool {
 		return comps[i].cy() < comps[j].cy()
 	})
@@ -613,7 +1019,7 @@ func RecognizeLinesFromBinary(bin []uint8, w, h int) []string {
 		return rows[i].centerY < rows[j].centerY
 	})
 
-	var lines []string
+	var lines []RecognizedLine
 	for _, row := range rows {
 		if len(row.boxes) < 2 {
 			continue
@@ -622,51 +1028,64 @@ func RecognizeLinesFromBinary(bin []uint8, w, h int) []string {
 			return row.boxes[i].x0 < row.boxes[j].x0
 		})
 
-		spaceThreshold := math.Max(4.0, medianH*0.48)
-		var words [][]glyphBox
-		curWord := []glyphBox{row.boxes[0]}
+		// Find the primary column gap separating Label (left) from Numeric Value (right).
+		minColGap := math.Max(5.0, medianH*0.52)
+		splitAt := -1
+		bestGap := 0.0
 		for i := 1; i < len(row.boxes); i++ {
 			gap := float64(row.boxes[i].x0 - row.boxes[i-1].x1)
-			if gap >= spaceThreshold {
-				words = append(words, curWord)
-				curWord = []glyphBox{row.boxes[i]}
-			} else {
-				curWord = append(curWord, row.boxes[i])
+			if gap >= minColGap && gap > bestGap {
+				bestGap = gap
+				splitAt = i
 			}
 		}
-		words = append(words, curWord)
 
-		var lineParts []string
-		for wi, word := range words {
-			charMode := 0
-			if len(words) >= 2 {
-				if wi == len(words)-1 {
-					charMode = 1 // numeric value zone
-				} else {
-					charMode = 2 // label text zone (letters only)
+		if splitAt > 0 && splitAt < len(row.boxes) {
+			leftBoxes := row.boxes[:splitAt]
+			rightBoxes := row.boxes[splitAt:]
+			if len(leftBoxes) >= 2 && len(rightBoxes) >= 2 {
+				labelTok := classifyWord(compMap, w, leftBoxes, medianH, 2)
+				valueTok := classifyWord(compMap, w, rightBoxes, medianH, 1)
+				if labelTok != "" && valueTok != "" {
+					lines = append(lines, RecognizedLine{
+						Text:    labelTok + " " + valueTok,
+						CenterY: row.centerY,
+					})
+					continue
 				}
-			}
-			var sb strings.Builder
-			for _, gb := range word {
-				ch := classifyGlyphBox(bin, w, gb, medianH, charMode)
-				if ch != 0 {
-					sb.WriteRune(ch)
-				}
-			}
-			tok := sb.String()
-			if tok != "" {
-				lineParts = append(lineParts, tok)
 			}
 		}
-		if len(lineParts) > 0 {
-			lines = append(lines, strings.Join(lineParts, " "))
+
+		// Fallback for single-column rows (e.g. occluded label leaving only "2.181/2.181", or tight crop):
+		numTok := classifyWord(compMap, w, row.boxes, medianH, 1)
+		normNum := NormalizeNumericOcrToken(numTok)
+		if reRatio.MatchString(normNum) || rePercent.MatchString(normNum) {
+			lines = append(lines, RecognizedLine{Text: numTok, CenterY: row.centerY})
+			continue
+		}
+		mixTok := classifyWord(compMap, w, row.boxes, medianH, 0)
+		if mixTok != "" {
+			lines = append(lines, RecognizedLine{Text: mixTok, CenterY: row.centerY})
 		}
 	}
 
 	return lines
 }
 
-func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charMode int) rune {
+// RecognizeLinesFromBinary returns recognized text rows (compatible wrapper around RecognizeLinesWithYFromBinary).
+func RecognizeLinesFromBinary(bin []uint8, w, h int) []string {
+	withY := RecognizeLinesWithYFromBinary(bin, w, h)
+	if len(withY) == 0 {
+		return nil
+	}
+	out := make([]string, len(withY))
+	for i, l := range withY {
+		out[i] = l.Text
+	}
+	return out
+}
+
+func classifyGlyphBox(compMap []int, imgW int, gb glyphBox, medianH float64, charMode int) rune {
 	gw := gb.width()
 	gh := gb.height()
 	if gw <= 0 || gh <= 0 {
@@ -681,22 +1100,27 @@ func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charM
 		return '.'
 	}
 
+	// In numeric value zone, real digits & '/' are always full height (>= 0.72 * medianH).
+	if charMode == 1 && float64(gh) < medianH*0.72 {
+		return 0
+	}
+
 	aspect := float64(gw) / float64(gh)
 	if aspect < 0.32 {
-		if charMode == 1 {
+		if charMode == 1 || charMode == 0 {
 			topRight, botLeft := 0, 0
 			midY := (gb.y0 + gb.y1) / 2
 			midX := (gb.x0 + gb.x1) / 2
 			for y := gb.y0; y <= midY; y++ {
 				for x := midX; x <= gb.x1; x++ {
-					if bin[y*imgW+x] > 0 {
+					if compMap[y*imgW+x] == gb.id {
 						topRight++
 					}
 				}
 			}
 			for y := midY; y <= gb.y1; y++ {
 				for x := gb.x0; x <= midX; x++ {
-					if bin[y*imgW+x] > 0 {
+					if compMap[y*imgW+x] == gb.id {
 						botLeft++
 					}
 				}
@@ -704,12 +1128,14 @@ func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charM
 			if gw >= 4 && topRight > 0 && botLeft > 0 && topRight+botLeft > gb.area*7/10 {
 				return '/'
 			}
-			return '1'
+			if charMode == 1 {
+				return '1'
+			}
 		}
 		return 'i'
 	}
 
-	// Resample glyph box to 7x9 grid
+	// Resample strictly this glyph component's own pixels to 7x9 grid
 	var sample [9][7]float64
 	for ty := 0; ty < 9; ty++ {
 		sy0 := gb.y0 + (ty*gh)/9
@@ -727,7 +1153,7 @@ func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charM
 			total := 0
 			for y := sy0; y < sy1 && y <= gb.y1; y++ {
 				for x := sx0; x < sx1 && x <= gb.x1; x++ {
-					if bin[y*imgW+x] > 0 {
+					if compMap[y*imgW+x] == gb.id {
 						hits++
 					}
 					total++
@@ -739,7 +1165,6 @@ func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charM
 		}
 	}
 
-	// Measure bottom-left ink density (rows 7..8, cols 0..2) to reliably separate '2'/'3' from '1'
 	botLeftInk := 0
 	for ty := 7; ty <= 8; ty++ {
 		for tx := 0; tx <= 2; tx++ {
@@ -790,7 +1215,6 @@ func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charM
 		}
 		score := iou*0.65 + f1*0.35
 
-		// Aspect-ratio & shape priors for crisp digit separation
 		botRowInk := 0
 		for tx := 0; tx < 7; tx++ {
 			if sample[8][tx] > 0 {
@@ -814,6 +1238,43 @@ func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charM
 		if tmpl.ch == '0' && aspect < 0.45 {
 			score -= 0.10
 		}
+		// Crisp '/' vs '7' separation: '/' dips below baseline (taller than digits) and lacks a top-left bar
+		if tmpl.ch == '/' || tmpl.ch == '7' {
+			topLeftInk := 0
+			for ty := 0; ty <= 1; ty++ {
+				for tx := 0; tx <= 2; tx++ {
+					if sample[ty][tx] > 0 {
+						topLeftInk++
+					}
+				}
+			}
+			isTallSlash := float64(gh) >= medianH*1.12
+			if tmpl.ch == '/' {
+				if isTallSlash {
+					score += 0.14
+				}
+				if topLeftInk == 0 {
+					score += 0.08
+				}
+			} else if tmpl.ch == '7' {
+				if topLeftInk == 0 {
+					score -= 0.22
+				}
+				if isTallSlash {
+					score -= 0.18
+				}
+			}
+		}
+		// X-height vs ascender height prior: short lowercase 'a'/'e'/'n' cannot be tall ascender 'd'/'h'/'L'
+		if charMode != 1 {
+			hRatio := float64(gh) / math.Max(1.0, medianH)
+			if (tmpl.ch == 'd' || tmpl.ch == 'h' || tmpl.ch == 'L' || tmpl.ch == 'B') && hRatio < 0.80 {
+				score -= 0.18
+			}
+			if (tmpl.ch == 'a' || tmpl.ch == 'e' || tmpl.ch == 'n' || tmpl.ch == 'r') && hRatio < 0.82 {
+				score += 0.08
+			}
+		}
 		if score > bestScore {
 			bestScore = score
 			bestRune = tmpl.ch
@@ -827,7 +1288,7 @@ func classifyGlyphBox(bin []uint8, imgW int, gb glyphBox, medianH float64, charM
 }
 
 var (
-	reTrailingVal = regexp.MustCompile(`[:=\-\s]+([0-9OoQqIl|!SsBbZz.,\s/%]+)$`)
+	reTrailingVal = regexp.MustCompile(`[:=\-\s]+([0-9OoQqIil|!SsBbZz.,\s/%]+)$`)
 	reThousands   = regexp.MustCompile(`(\d)[.,](\d{3})(?:\b|[^0-9])`)
 	reRatio       = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)`)
 	rePercent     = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*%`)
@@ -837,16 +1298,14 @@ var (
 func NormalizeNumericOcrToken(raw string) string {
 	replacer := strings.NewReplacer(
 		"O", "0", "o", "0", "Q", "0", "q", "0",
-		"I", "1", "l", "1", "|", "1", "!", "1",
+		"I", "1", "i", "1", "l", "1", "|", "1", "!", "1",
 		"S", "5", "s", "5",
 		"B", "8", "b", "8",
 		"Z", "2", "z", "2",
 	)
 	out := replacer.Replace(raw)
-	// Strip German/US thousands separators like 2.181 or 12,450 (while keeping decimals like 38.5%)
 	for i := 0; i < 3; i++ {
 		next := reThousands.ReplaceAllStringFunc(out, func(m string) string {
-			// m looks like "2.181/" or "2.181" -> strip the separator at index 1
 			return m[:1] + m[2:]
 		})
 		if next == out {
@@ -892,6 +1351,16 @@ func ExtractNumericFromLine(line string, fixNoise bool) *VitalReading {
 	return nil
 }
 
+func isPlausibleVital(r *VitalReading) bool {
+	if r == nil {
+		return false
+	}
+	if r.HasMax {
+		return r.Max > 0 && r.Current >= 0 && r.Current <= r.Max*1.08
+	}
+	return r.Current >= 0
+}
+
 func editDistance(a, b string) int {
 	ra, rb := []rune(a), []rune(b)
 	la, lb := len(ra), len(rb)
@@ -923,14 +1392,22 @@ func editDistance(a, b string) int {
 func matchesAnyKeyword(line string, keywords []string) bool {
 	low := strings.ToLower(line)
 	fields := strings.Fields(low)
-	labelWord := ""
-	if len(fields) > 0 {
-		labelWord = strings.TrimFunc(fields[0], func(r rune) bool {
-			return r < 'a' || r > 'z'
-		})
+	var alphaParts []string
+	for _, f := range fields {
+		clean := strings.TrimFunc(f, func(r rune) bool { return r < 'a' || r > 'z' })
+		if clean != "" {
+			alphaParts = append(alphaParts, clean)
+		}
 	}
-	// Normalize common outlined serif M-splits ("iw"/"wi"/"in" -> "m")
-	normLabel := strings.NewReplacer("iw", "m", "wi", "m").Replace(labelWord)
+	labelWord := ""
+	labelJoined := ""
+	if len(alphaParts) > 0 {
+		labelWord = alphaParts[0]
+		labelJoined = strings.Join(alphaParts, "")
+	}
+	normReplacer := strings.NewReplacer("iw", "m", "wi", "m", "id", "m")
+	normLabel := normReplacer.Replace(labelWord)
+	normJoined := normReplacer.Replace(labelJoined)
 
 	for _, kw := range keywords {
 		k := strings.ToLower(strings.TrimSpace(kw))
@@ -940,22 +1417,26 @@ func matchesAnyKeyword(line string, keywords []string) bool {
 		// Short 2-3 letter keywords (HP, MP, SP, LP) must match the whole label token
 		// so words like "Spirit" never falsely match "SP".
 		if len(k) <= 3 {
-			if normLabel == k || labelWord == k {
+			if normLabel == k || labelWord == k || normJoined == k {
 				return true
 			}
-			for _, f := range fields {
-				cleanF := strings.TrimFunc(f, func(r rune) bool { return r < 'a' || r > 'z' })
-				if cleanF == k {
+			for _, f := range alphaParts {
+				if f == k {
 					return true
 				}
 			}
 			continue
 		}
-		if strings.Contains(low, k) || strings.Contains(normLabel, k) {
+		if strings.Contains(low, k) || strings.Contains(normLabel, k) || strings.Contains(normJoined, k) {
 			return true
 		}
 		if len(normLabel) >= 3 && absInt(len(normLabel)-len(k)) <= 1 {
 			if editDistance(normLabel, k) <= 1 {
+				return true
+			}
+		}
+		if normJoined != normLabel && len(normJoined) >= 3 && absInt(len(normJoined)-len(k)) <= 1 {
+			if editDistance(normJoined, k) <= 1 {
 				return true
 			}
 		}
@@ -972,14 +1453,14 @@ func ParseVitalsFromLines(lines []string, rec RecognitionConfig) ParsedVitals {
 			continue
 		}
 		if out.Life == nil && matchesAnyKeyword(line, rec.LifeKeywords) {
-			if r := ExtractNumericFromLine(line, rec.OcrNoiseCorrection); r != nil {
+			if r := ExtractNumericFromLine(line, rec.OcrNoiseCorrection); isPlausibleVital(r) {
 				r.LineIndex = idx
 				out.Life = r
 				continue
 			}
 		}
 		if out.Mana == nil && matchesAnyKeyword(line, rec.ManaKeywords) {
-			if r := ExtractNumericFromLine(line, rec.OcrNoiseCorrection); r != nil {
+			if r := ExtractNumericFromLine(line, rec.OcrNoiseCorrection); isPlausibleVital(r) {
 				r.LineIndex = idx
 				out.Mana = r
 				continue
@@ -989,52 +1470,331 @@ func ParseVitalsFromLines(lines []string, rec RecognitionConfig) ParsedVitals {
 	return out
 }
 
-// RecognizeVitalsFromBGRA runs Pass A (outlined HUD text — works on speckled stone, lava, snow, dark)
-// and falls back to Pass B (integral-image adaptive local contrast for flat non-outlined text).
-func RecognizeVitalsFromBGRA(bgra []byte, w, h int, rec RecognitionConfig) ParsedVitals {
-	outlinedBin := PreprocessOutlinedText(bgra, w, h)
-	outlinedLines := RecognizeLinesFromBinary(outlinedBin, w, h)
-	res := ParseVitalsFromLines(outlinedLines, rec)
-	if res.Life != nil && res.Mana != nil {
-		return res
+func runAllWeatherPasses(bgra []byte, w, h int, mode string, visit func(passIdx int, lines []RecognizedLine) bool) {
+	passes := [4]func() []uint8{
+		func() []uint8 { return PreprocessBoundedOutline(bgra, w, h) },
+		func() []uint8 { return PreprocessDarkOutlineOnBrightBg(bgra, w, h) },
+		func() []uint8 { return PreprocessPureBrightText(bgra, w, h) },
+		func() []uint8 { return PreprocessBGRA(bgra, w, h, mode) },
 	}
+	for i, fn := range passes {
+		bin := fn()
+		lines := RecognizeLinesWithYFromBinary(bin, w, h)
+		if visit(i, lines) {
+			return
+		}
+	}
+}
 
-	adaptiveBin := PreprocessBGRA(bgra, w, h, rec.PreprocessMode)
-	adaptiveLines := RecognizeLinesFromBinary(adaptiveBin, w, h)
-	fallback := ParseVitalsFromLines(adaptiveLines, rec)
-	if res.Life == nil {
-		res.Life = fallback.Life
-	}
-	if res.Mana == nil {
-		res.Mana = fallback.Mana
-	}
+// RecognizeVitalsFromBGRA runs the 4-pass all-background ensemble for dual-line combined ROIs.
+func RecognizeVitalsFromBGRA(bgra []byte, w, h int, rec RecognitionConfig) ParsedVitals {
+	var res ParsedVitals
+	runAllWeatherPasses(bgra, w, h, rec.PreprocessMode, func(_ int, lines []RecognizedLine) bool {
+		texts := make([]string, len(lines))
+		for i, l := range lines {
+			texts[i] = l.Text
+		}
+		parsed := ParseVitalsFromLines(texts, rec)
+		if res.Life == nil {
+			res.Life = parsed.Life
+		}
+		if res.Mana == nil {
+			res.Mana = parsed.Mana
+		}
+		return res.Life != nil && res.Mana != nil
+	})
 	return res
 }
 
-// RecognizeSingleVitalFromBGRA reads a dedicated Life OR Mana ROI box.
-// If the ROI contains multiple lines (like Life + Shield + Ward), it finds the matching keyword line;
-// if the user crops strictly around the number itself (no label), it gracefully falls back to the first valid ratio/percent!
+// RecognizeSingleVitalFromBGRA reads a dedicated Life OR Mana ROI box across all 4 all-background passes,
+// including cross-pass same-row fusion (e.g. Pass 2 reads label on Row Y while Pass 1 reads exact numbers on Row Y).
 func RecognizeSingleVitalFromBGRA(bgra []byte, w, h int, rec RecognitionConfig, target string) *VitalReading {
-	tryBin := func(bin []uint8) *VitalReading {
-		lines := RecognizeLinesFromBinary(bin, w, h)
-		parsed := ParseVitalsFromLines(lines, rec)
-		if target == "life" && parsed.Life != nil {
-			return parsed.Life
-		}
-		if target == "mana" && parsed.Mana != nil {
-			return parsed.Mana
-		}
-		// Fallback ONLY if the ROI has a single line (user cropped just the number "2.181/2.181")
-		if len(lines) == 1 {
-			return ExtractNumericFromLine(lines[0], rec.OcrNoiseCorrection)
-		}
-		return nil
+	keywords := rec.LifeKeywords
+	if target == "mana" {
+		keywords = rec.ManaKeywords
 	}
 
-	if r := tryBin(PreprocessOutlinedText(bgra, w, h)); r != nil {
-		return r
+	type ratioHit struct {
+		reading *VitalReading
+		centerY float64
+		passIdx int
 	}
-	return tryBin(PreprocessBGRA(bgra, w, h, rec.PreprocessMode))
+
+	var singleLineFallback *VitalReading
+	var bareKeywordFallback *VitalReading
+	var found *VitalReading
+	var kwRowYs []float64
+	var allRatios []ratioHit
+
+	runAllWeatherPasses(bgra, w, h, rec.PreprocessMode, func(passIdx int, lines []RecognizedLine) bool {
+		for idx, l := range lines {
+			isKw := matchesAnyKeyword(l.Text, keywords)
+			if isKw {
+				kwRowYs = append(kwRowYs, l.CenterY)
+			}
+			if r := ExtractNumericFromLine(l.Text, rec.OcrNoiseCorrection); isPlausibleVital(r) {
+				r.LineIndex = idx
+				if isKw {
+					if r.HasMax || r.HasPercent {
+						if !r.HasMax || r.Current <= r.Max {
+							found = r
+							return true
+						}
+						if bareKeywordFallback == nil {
+							bareKeywordFallback = r
+						}
+					} else if bareKeywordFallback == nil {
+						bareKeywordFallback = r
+					}
+				}
+				if r.HasMax || r.HasPercent {
+					allRatios = append(allRatios, ratioHit{reading: r, centerY: l.CenterY, passIdx: passIdx})
+				}
+				if singleLineFallback == nil && len(lines) == 1 && (r.HasMax || r.HasPercent) {
+					singleLineFallback = r
+				}
+			}
+		}
+		return false
+	})
+
+	if found != nil {
+		return found
+	}
+
+	// Cross-pass row fusion: if one pass recognized the keyword on Row Y and another pass read
+	// a crisp ratio/percent on the EXACT same Row Y (|dy| <= 7px), fuse them!
+	if len(kwRowYs) > 0 && len(allRatios) > 0 {
+		var best *ratioHit
+		bestDist := 7.5
+		for _, ky := range kwRowYs {
+			for i := range allRatios {
+				cand := &allRatios[i]
+				d := math.Abs(cand.centerY - ky)
+				if d <= bestDist && (best == nil || cand.passIdx < best.passIdx || (cand.passIdx == best.passIdx && d < bestDist)) {
+					best = cand
+					bestDist = d
+				}
+			}
+		}
+		if best != nil {
+			return best.reading
+		}
+	}
+
+	if bareKeywordFallback != nil {
+		return bareKeywordFallback
+	}
+	return singleLineFallback
+}
+
+// VitalTracker maintains flicker-free, rock-solid continuity for a single dedicated Life or Mana ROI:
+//  1. Runs the 4-pass all-background ensemble (short-circuiting on Pass 1 for ~3ms normal latency).
+//  2. Always prefers an explicit keyword match first (tracking row reorderings automatically),
+//     plus cross-pass same-row label+value fusion for mixed/faint-outline backgrounds.
+//  3. When a particle/flash temporarily obscures the dimmer label ("Life"/"Mana"), locks onto the
+//     crisp numeric value via confirmed Max value (/2181, /462) and row Y-coordinate!
+//  4. Holds the last valid reading across brief transient full-screen flashes (450ms grace) so
+//     the HUD NEVER flickers "--", while updating instantaneously on any real value change.
+type VitalTracker struct {
+	target          string
+	graceWindow     time.Duration
+	lastValid       *VitalReading
+	lastSeenAt      time.Time
+	confirmedMax    float64
+	hasConfirmedMax bool
+	confirmedY      float64
+	hasConfirmedY   bool
+	inGrace         bool
+}
+
+func NewVitalTracker(target string) *VitalTracker {
+	return &VitalTracker{
+		target:      target,
+		graceWindow: 450 * time.Millisecond,
+	}
+}
+
+func (t *VitalTracker) Reset() {
+	t.lastValid = nil
+	t.lastSeenAt = time.Time{}
+	t.confirmedMax = 0
+	t.hasConfirmedMax = false
+	t.confirmedY = 0
+	t.hasConfirmedY = false
+	t.inGrace = false
+}
+
+// NeedsRefresh returns true when the tracker is currently uninitialized or holding a grace value,
+// signaling the monitor loop to bypass the static pixel-diff skip gate until lock is restored.
+func (t *VitalTracker) NeedsRefresh() bool {
+	return t.lastValid == nil || t.inGrace
+}
+
+func (t *VitalTracker) commit(r *VitalReading, centerY float64, hasY bool, updateMax bool, now time.Time) *VitalReading {
+	cp := *r
+	t.lastValid = &cp
+	t.lastSeenAt = now
+	t.inGrace = false
+	if hasY {
+		t.confirmedY = centerY
+		t.hasConfirmedY = true
+	}
+	if updateMax && r.HasMax && r.Max > 0 {
+		t.confirmedMax = r.Max
+		t.hasConfirmedMax = true
+	}
+	return &cp
+}
+
+func (t *VitalTracker) UpdateFromBGRA(bgra []byte, w, h int, rec RecognitionConfig, now time.Time) *VitalReading {
+	keywords := rec.LifeKeywords
+	if t.target == "mana" {
+		keywords = rec.ManaKeywords
+	}
+
+	type numericCand struct {
+		reading *VitalReading
+		centerY float64
+		passIdx int
+	}
+
+	var matched *VitalReading
+	var matchedY float64
+	var bareMatched *VitalReading
+	var bareMatchedY float64
+	var singleLineCand *numericCand
+	var kwRowYs []float64
+	var ratioCands []numericCand
+
+	runAllWeatherPasses(bgra, w, h, rec.PreprocessMode, func(passIdx int, lines []RecognizedLine) bool {
+		// Priority 1: explicit keyword match with full ratio/percent (follows dynamic row shifts immediately!)
+		for idx, l := range lines {
+			isKw := matchesAnyKeyword(l.Text, keywords)
+			if isKw {
+				kwRowYs = append(kwRowYs, l.CenterY)
+			}
+			if r := ExtractNumericFromLine(l.Text, rec.OcrNoiseCorrection); isPlausibleVital(r) {
+				r.LineIndex = idx
+				if isKw {
+					if r.HasMax || r.HasPercent {
+						if !r.HasMax || r.Current <= r.Max {
+							matched = r
+							matchedY = l.CenterY
+							return true
+						}
+						if bareMatched == nil {
+							bareMatched = r
+							bareMatchedY = l.CenterY
+						}
+					} else if bareMatched == nil {
+						bareMatched = r
+						bareMatchedY = l.CenterY
+					}
+				}
+				if r.HasMax {
+					ratioCands = append(ratioCands, numericCand{
+						reading: r,
+						centerY: l.CenterY,
+						passIdx: passIdx,
+					})
+				}
+				if singleLineCand == nil && len(lines) == 1 && (r.HasMax || r.HasPercent) {
+					singleLineCand = &numericCand{
+						reading: r,
+						centerY: l.CenterY,
+						passIdx: passIdx,
+					}
+				}
+			}
+		}
+		return false
+	})
+
+	if matched != nil {
+		return t.commit(matched, matchedY, true, true, now)
+	}
+
+	// Priority 1b: cross-pass same-row fusion (keyword row from one pass + crisp ratio from another pass)
+	if len(kwRowYs) > 0 && len(ratioCands) > 0 {
+		var best *numericCand
+		bestDist := 7.5
+		for _, ky := range kwRowYs {
+			for i := range ratioCands {
+				c := &ratioCands[i]
+				d := math.Abs(c.centerY - ky)
+				if d <= bestDist && (best == nil || c.passIdx < best.passIdx || (c.passIdx == best.passIdx && d < bestDist)) {
+					best = c
+					bestDist = d
+				}
+			}
+		}
+		if best != nil {
+			return t.commit(best.reading, best.centerY, true, true, now)
+		}
+	}
+
+	// Priority 2: exact confirmed Max match (e.g. "/2181" or "/462") when label is occluded
+	if t.hasConfirmedMax && len(ratioCands) > 0 {
+		var best *numericCand
+		bestDist := math.MaxFloat64
+		for i := range ratioCands {
+			c := &ratioCands[i]
+			if math.Abs(c.reading.Max-t.confirmedMax) <= 1.0 {
+				dist := 0.0
+				if t.hasConfirmedY {
+					dist = math.Abs(c.centerY - t.confirmedY)
+				}
+				if best == nil || dist < bestDist || (dist == bestDist && c.passIdx < best.passIdx) {
+					best = c
+					bestDist = dist
+				}
+			}
+		}
+		if best != nil {
+			return t.commit(best.reading, best.centerY, true, false, now)
+		}
+	}
+
+	// Priority 3: tight single-line crop (no label present in ROI)
+	if singleLineCand != nil {
+		return t.commit(singleLineCand.reading, singleLineCand.centerY, true, !t.hasConfirmedMax, now)
+	}
+
+	// Priority 4: confirmed Y-row continuity if Max changed on the exact frame label was occluded
+	if t.hasConfirmedY && len(ratioCands) > 0 {
+		var best *numericCand
+		bestDist := 9.0
+		for i := range ratioCands {
+			c := &ratioCands[i]
+			dist := math.Abs(c.centerY - t.confirmedY)
+			if dist <= bestDist {
+				if t.hasConfirmedMax && (c.reading.Max < t.confirmedMax*0.5 || c.reading.Max > t.confirmedMax*2.0) {
+					continue
+				}
+				best = c
+				bestDist = dist
+			}
+		}
+		if best != nil {
+			return t.commit(best.reading, best.centerY, true, false, now)
+		}
+	}
+
+	if bareMatched != nil && !t.hasConfirmedMax {
+		return t.commit(bareMatched, bareMatchedY, true, false, now)
+	}
+
+	// Priority 5: brief transient grace period (prevents "--" flicker during 1-4 frame flashes)
+	if t.lastValid != nil && now.Sub(t.lastSeenAt) <= t.graceWindow {
+		t.inGrace = true
+		cp := *t.lastValid
+		return &cp
+	}
+
+	t.inGrace = false
+	t.lastValid = nil
+	return nil
 }
 
 func minInt(a, b int) int {

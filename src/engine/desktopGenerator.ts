@@ -12,7 +12,7 @@ export interface DesktopExportBundle {
  * Builds the user-visible configuration object (intentionally omits the private update repository slug).
  */
 export function buildUserConfigPayload(config: AppConfig): Record<string, unknown> {
-  const safeVersion = config.updater.currentVersion.trim() || '1.1.0';
+  const safeVersion = config.updater.currentVersion.trim() || '1.2.0';
   const safeExeName = (config.updater.exeAssetName.trim() || 'VialGuard.exe').replace(
     /[^A-Za-z0-9_.-]/g,
     ''

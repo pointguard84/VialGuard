@@ -480,6 +480,8 @@ func (a *desktopApp) toggleMonitor() {
 
 func (a *desktopApp) monitorLoop() {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	lifeTracker := NewVitalTracker("life")
+	manaTracker := NewVitalTracker("mana")
 	var prevLifeFrame []byte
 	var prevManaFrame []byte
 	var lastLife *VitalReading
@@ -487,6 +489,7 @@ func (a *desktopApp) monitorLoop() {
 	var lastEpoch int64 = -1
 	var lifeCdUntil time.Time
 	var manaCdUntil time.Time
+	wasPaused := false
 
 	for a.running.Load() {
 		cfg := a.getConfig()
@@ -495,13 +498,15 @@ func (a *desktopApp) monitorLoop() {
 			pollMs = 25
 		}
 
-		// Reset cached frames whenever user re-selects a ROI window
+		// Reset cached frames & trackers whenever user re-selects a ROI window
 		if ep := a.roiEpoch.Load(); ep != lastEpoch {
 			lastEpoch = ep
 			prevLifeFrame = nil
 			prevManaFrame = nil
 			lastLife = nil
 			lastMana = nil
+			lifeTracker.Reset()
+			manaTracker.Reset()
 		}
 
 		// Global emergency stop key check
@@ -514,34 +519,35 @@ func (a *desktopApp) monitorLoop() {
 
 		// Instant auto-pause when chosen app is not in foreground
 		if !IsTargetAppFocused(cfg) {
+			wasPaused = true
 			a.setMonitorStatus("Pausiert — nicht im Vordergrund")
 			time.Sleep(75 * time.Millisecond)
 			continue
 		}
 
-		changed := false
+		now := time.Now()
+		changed := wasPaused
+		wasPaused = false
 
-		// 1. Dedicated Life ROI with pixel-diff skip gate
+		// 1. Dedicated Life ROI with pixel-diff skip gate + flicker-free tracker
 		if lifeFrame := GrabROIBGRA(cfg.LifeROI); lifeFrame != nil {
 			diff := ComputeRegionDiffScore(prevLifeFrame, lifeFrame)
-			if prevLifeFrame == nil || diff >= cfg.Recognition.DiffThreshold {
+			if prevLifeFrame == nil || diff >= cfg.Recognition.DiffThreshold || lifeTracker.NeedsRefresh() {
 				prevLifeFrame = lifeFrame
-				lastLife = RecognizeSingleVitalFromBGRA(lifeFrame, cfg.LifeROI.Width, cfg.LifeROI.Height, cfg.Recognition, "life")
+				lastLife = lifeTracker.UpdateFromBGRA(lifeFrame, cfg.LifeROI.Width, cfg.LifeROI.Height, cfg.Recognition, now)
 				changed = true
 			}
 		}
 
-		// 2. Dedicated Mana ROI with pixel-diff skip gate
+		// 2. Dedicated Mana ROI with pixel-diff skip gate + flicker-free tracker
 		if manaFrame := GrabROIBGRA(cfg.ManaROI); manaFrame != nil {
 			diff := ComputeRegionDiffScore(prevManaFrame, manaFrame)
-			if prevManaFrame == nil || diff >= cfg.Recognition.DiffThreshold {
+			if prevManaFrame == nil || diff >= cfg.Recognition.DiffThreshold || manaTracker.NeedsRefresh() {
 				prevManaFrame = manaFrame
-				lastMana = RecognizeSingleVitalFromBGRA(manaFrame, cfg.ManaROI.Width, cfg.ManaROI.Height, cfg.Recognition, "mana")
+				lastMana = manaTracker.UpdateFromBGRA(manaFrame, cfg.ManaROI.Width, cfg.ManaROI.Height, cfg.Recognition, now)
 				changed = true
 			}
 		}
-
-		now := time.Now()
 
 		// Trigger Life potion using user Min-Delay + automatic 0..100ms randomization
 		if EvaluateThreshold(lastLife, cfg.LifeRule) && now.After(lifeCdUntil) {
