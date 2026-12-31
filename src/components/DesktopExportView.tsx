@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   Copy,
   Download,
   RefreshCw,
@@ -9,12 +10,13 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { FIXED_GITHUB_REPO, type AppConfig } from '../engine/types';
-import { generateDesktopBundle } from '../engine/desktopGenerator';
+import { buildUserConfigPayload, generateDesktopBundle } from '../engine/desktopGenerator';
 import {
   checkGithubLatestRelease,
   type GithubReleaseCheck,
 } from '../engine/githubUpdater';
 import { buildZipArchive } from '../engine/zipBuilder';
+import { embedConfigIntoExe, isWindowsPeExecutable } from '../engine/exePatcher';
 
 interface DesktopExportViewProps {
   config: AppConfig;
@@ -39,21 +41,21 @@ const EXPORT_FILES: Array<{
     filename: 'vialguard_app.py',
     zipPath: 'vialguard_app.py',
     summary:
-      'Log-freie Windows Desktop-App (DXCam + OpenCV + RapidOCR + Win32 Fokus-Hook + integrierter 1-Klick-Updater)',
+      'Optionaler Python-Quellcode (DXCam + OpenCV + RapidOCR + Win32 Fokus-Hook + integrierter 1-Klick-Updater)',
   },
   {
     key: 'githubWorkflowYml',
     filename: 'release-exe.yml',
     zipPath: '.github/workflows/release-exe.yml',
     summary:
-      'Automatischer Windows-Build-Workflow: erzeugt bei jedem Push eine signierte VialGuard.exe als Release',
+      'Automatischer Windows-Build-Workflow: erzeugt bei jedem Push eine neue VialGuard.exe als Release',
   },
   {
     key: 'buildExeBat',
     filename: 'build_exe.bat',
     zipPath: 'build_exe.bat',
     summary:
-      'Lokaler 1-Klick Windows-Compiler (erstellt dist\\VialGuard.exe ohne Konsolenfenster per PyInstaller)',
+      'Lokaler Windows-Compiler für eigene Anpassungen (erstellt dist\\VialGuard.exe ohne Konsolenfenster)',
   },
   {
     key: 'configJson',
@@ -66,7 +68,7 @@ const EXPORT_FILES: Array<{
     key: 'requirementsTxt',
     filename: 'requirements.txt',
     zipPath: 'requirements.txt',
-    summary: 'Abhängigkeiten für den lokalen oder automatischen Windows-Build',
+    summary: 'Abhängigkeiten für optionale lokale Python-Builds',
   },
 ];
 
@@ -103,11 +105,12 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
   config,
   onUpdateConfig,
 }) => {
-  const [selectedFile, setSelectedFile] = useState<ExportFileKey>('pythonApp');
+  const [selectedFile, setSelectedFile] = useState<ExportFileKey>('configJson');
   const [copied, setCopied] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [downloadingExe, setDownloadingExe] = useState(false);
   const [releaseCheck, setReleaseCheck] = useState<GithubReleaseCheck | null>(null);
-  const [exeNotice, setExeNotice] = useState<string | null>(null);
+  const [exeNotice, setExeNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   const bundle = useMemo(() => generateDesktopBundle(config), [config]);
   const activeMeta = EXPORT_FILES.find((f) => f.key === selectedFile) ?? EXPORT_FILES[0];
@@ -130,7 +133,7 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
         content: bundle[f.key],
       }))
     );
-    triggerBinaryDownload('VialGuard-Windows-EXE-Builder.zip', zipBytes, 'application/zip');
+    triggerBinaryDownload('VialGuard-Quellcode-Paket.zip', zipBytes, 'application/zip');
   };
 
   const handleCheckUpdate = async () => {
@@ -147,47 +150,49 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
 
   const handleExeDownloadClick = async () => {
     setExeNotice(null);
-
-    if (releaseCheck?.exeDownloadUrl) {
-      const a = document.createElement('a');
-      a.href = releaseCheck.exeDownloadUrl;
-      a.download = releaseCheck.exeFileName ?? config.updater.exeAssetName;
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      return;
-    }
-
-    setChecking(true);
-    const check = await checkGithubLatestRelease(
-      FIXED_GITHUB_REPO,
-      config.updater.currentVersion,
-      config.updater.exeAssetName
+    setDownloadingExe(true);
+    const fileName = (config.updater.exeAssetName.trim() || 'VialGuard.exe').replace(
+      /[^A-Za-z0-9_.-]/g,
+      ''
     );
-    setReleaseCheck(check);
-    setChecking(false);
 
-    if (check.exeDownloadUrl) {
-      const a = document.createElement('a');
-      a.href = check.exeDownloadUrl;
-      a.download = check.exeFileName ?? config.updater.exeAssetName;
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      return;
+    try {
+      const response = await fetch('/VialGuard.exe', { cache: 'no-store' });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const rawBuffer = await response.arrayBuffer();
+      const rawBytes = new Uint8Array(rawBuffer);
+      if (!isWindowsPeExecutable(rawBytes)) {
+        throw new Error('Ungültige Windows-Programmdatei');
+      }
+
+      const liveConfigPayload = buildUserConfigPayload(config);
+      const configuredExe = embedConfigIntoExe(rawBytes, liveConfigPayload);
+
+      triggerBinaryDownload(
+        fileName.toLowerCase().endsWith('.exe') ? fileName : `${fileName}.exe`,
+        configuredExe,
+        'application/vnd.microsoft.portable-executable'
+      );
+
+      setExeNotice({
+        kind: 'success',
+        text: `${fileName} (${formatMegabytes(configuredExe.byteLength)}) mit deinen aktuellen Einstellungen heruntergeladen — direkt startbar unter Windows 10/11 (ohne Installation).`,
+      });
+    } catch {
+      setExeNotice({
+        kind: 'error',
+        text: 'Die VialGuard.exe konnte nicht geladen werden. Bitte versuche es erneut.',
+      });
+    } finally {
+      setDownloadingExe(false);
     }
-
-    handleDownloadBuilderZip();
-    setExeNotice(
-      'Es liegt noch kein veröffentlichtes .exe-Release vor. Das fertige Builder-Paket (VialGuard-Windows-EXE-Builder.zip) wurde direkt heruntergeladen — lokal per build_exe.bat bauen oder den Workflow pushen, danach lädt dieser Button automatisch die fertige VialGuard.exe.'
-    );
   };
 
   return (
     <div className="mx-auto max-w-[1140px] space-y-6">
-      {/* Primary EXE Download & Embedded Silent Updater */}
+      {/* Primary Direct EXE Download & Silent Updater */}
       <section
         aria-labelledby="exe-download-heading"
         className="rounded-xl border border-white/[0.08] bg-[#12151C] p-6"
@@ -198,10 +203,10 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
               id="exe-download-heading"
               className="font-display text-[16px] font-semibold text-[#F1F4F8]"
             >
-              Windows Desktop-App (.exe) & Auto-Updater
+              Fertige Windows Desktop-App (.exe) & Auto-Updater
             </h2>
             <p className="text-[13px] text-[#94A0B4]">
-              Eigenständige Windows-Anwendung ohne Logging-Ballast — mit integriertem 1-Klick-Updater für neue Versionen.
+              Eigenständige 64-Bit Windows-Anwendung ohne Installation und ohne Logging — übernimmt deine aktuellen Einstellungen automatisch.
             </p>
           </div>
 
@@ -212,18 +217,18 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
               className="inline-flex items-center gap-2 rounded-lg border border-white/[0.12] bg-[#0B0D11] px-3.5 py-2 text-[13px] font-medium text-[#E2E8F0] transition-colors hover:border-white/[0.22] whitespace-nowrap shrink-0"
             >
               <FolderArchive className="h-4 w-4 text-[#94A0B4]" />
-              <span>EXE-Builder (.zip)</span>
+              <span>Quellcode (.zip)</span>
             </button>
             <button
               type="button"
               onClick={handleExeDownloadClick}
-              disabled={checking}
+              disabled={downloadingExe}
               className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <Download className="h-4 w-4" />
               <span>
-                {releaseCheck?.exeDownloadUrl
-                  ? `${releaseCheck.exeFileName ?? config.updater.exeAssetName} herunterladen`
+                {downloadingExe
+                  ? 'Bereite .exe vor…'
                   : `${config.updater.exeAssetName || 'VialGuard.exe'} herunterladen`}
               </span>
             </button>
@@ -233,10 +238,18 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
         {exeNotice && (
           <div
             role="status"
-            className="mt-4 flex items-start gap-2.5 rounded-lg border border-[#3B82F6]/30 bg-[#3B82F6]/10 px-4 py-3 text-[12.5px] leading-relaxed text-[#BFDBFE]"
+            className={`mt-4 flex items-start gap-2.5 rounded-lg border px-4 py-3 text-[12.5px] leading-relaxed ${
+              exeNotice.kind === 'success'
+                ? 'border-[#10B981]/30 bg-[#10B981]/10 text-[#A7F3D0]'
+                : 'border-[#F59E0B]/30 bg-[#F59E0B]/10 text-[#FDE68A]'
+            }`}
           >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#60A5FA]" />
-            <span>{exeNotice}</span>
+            {exeNotice.kind === 'success' ? (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#10B981]" />
+            ) : (
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+            )}
+            <span>{exeNotice.text}</span>
           </div>
         )}
 
@@ -308,18 +321,18 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
         <div className="mt-5 grid grid-cols-1 gap-5 md:grid-cols-3">
           <div className="space-y-1">
             <div className="text-[13px] font-semibold text-[#F1F4F8]">
-              01. Fertige .exe laden oder bauen
+              01. Fertige .exe direkt herunterladen
             </div>
             <p className="text-[12.5px] leading-relaxed text-[#94A0B4]">
-              Lade die fertige <span className="font-mono text-[#CBD5E1]">VialGuard.exe</span> direkt über den Button oben oder baue sie einmalig lokal per <span className="font-mono text-[#CBD5E1]">build_exe.bat</span>.
+              Ein Klick auf <span className="font-mono text-[#CBD5E1]">VialGuard.exe herunterladen</span> liefert sofort die fertige Windows-App — inklusive deiner aktuellen Tasten, Schwellwerte und Lesefenster.
             </p>
           </div>
           <div className="space-y-1">
             <div className="text-[13px] font-semibold text-[#F1F4F8]">
-              02. Automatische Releases bei jedem Push
+              02. Doppelklick ohne Installation
             </div>
             <p className="text-[12.5px] leading-relaxed text-[#94A0B4]">
-              Die enthaltene <span className="font-mono text-[#CBD5E1]">.github/workflows/release-exe.yml</span> erstellt bei jedem Push automatisch eine neue <span className="font-mono text-[#CBD5E1]">VialGuard.exe</span> inkl. SHA256-Prüfsumme.
+              Starte die <span className="font-mono text-[#CBD5E1]">VialGuard.exe</span> direkt auf Windows 10/11 — keine Python-Installation, kein Konsolenfenster, keine Log-Dateien.
             </p>
           </div>
           <div className="space-y-1">
@@ -327,7 +340,7 @@ export const DesktopExportView: React.FC<DesktopExportViewProps> = ({
               03. 1-Klick-Update in der Desktop-App
             </div>
             <p className="text-[12.5px] leading-relaxed text-[#94A0B4]">
-              Ein Klick auf „Nach Updates suchen“ in der Desktop-App prüft still im Hintergrund, verifiziert die neue .exe und startet direkt aktualisiert neu.
+              Ein Klick auf „Nach Updates suchen“ in der Desktop-App prüft still im Hintergrund, verifiziert neue Versionen per SHA256 und startet direkt aktualisiert neu.
             </p>
           </div>
         </div>

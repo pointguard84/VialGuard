@@ -9,17 +9,16 @@ export interface DesktopExportBundle {
 }
 
 /**
- * Generates a complete, log-free Windows desktop application bundle with
- * pointguard84/VialGuard silently embedded for 1-click updates (hidden from end users).
+ * Builds the user-visible configuration object (intentionally omits the private update repository slug).
  */
-export function generateDesktopBundle(config: AppConfig): DesktopExportBundle {
-  const embeddedRepo = FIXED_GITHUB_REPO;
-  const embeddedBranch = 'main';
+export function buildUserConfigPayload(config: AppConfig): Record<string, unknown> {
   const safeVersion = config.updater.currentVersion.trim() || '1.0.0';
-  const safeExeName = (config.updater.exeAssetName.trim() || 'VialGuard.exe').replace(/[^A-Za-z0-9_.-]/g, '');
+  const safeExeName = (config.updater.exeAssetName.trim() || 'VialGuard.exe').replace(
+    /[^A-Za-z0-9_.-]/g,
+    ''
+  );
 
-  // Note: repository slug is intentionally omitted from user-visible config.json
-  const configPayload = {
+  return {
     profileName: config.profileName,
     targetProcess: config.targetProcess,
     targetWindowTitle: config.targetWindowTitle,
@@ -34,7 +33,19 @@ export function generateDesktopBundle(config: AppConfig): DesktopExportBundle {
       exeAssetName: safeExeName,
     },
   };
+}
 
+/**
+ * Generates a complete, log-free Windows desktop application bundle with
+ * pointguard84/VialGuard silently embedded for 1-click updates (hidden from end users).
+ */
+export function generateDesktopBundle(config: AppConfig): DesktopExportBundle {
+  const embeddedRepo = FIXED_GITHUB_REPO;
+  const embeddedBranch = 'main';
+  const safeVersion = config.updater.currentVersion.trim() || '1.0.0';
+  const safeExeName = (config.updater.exeAssetName.trim() || 'VialGuard.exe').replace(/[^A-Za-z0-9_.-]/g, '');
+
+  const configPayload = buildUserConfigPayload(config);
   const configJson = JSON.stringify(configPayload, null, 2);
 
   const requirementsTxt = [

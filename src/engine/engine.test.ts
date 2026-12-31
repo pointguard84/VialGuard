@@ -19,6 +19,13 @@ import {
   normalizeGithubRepoSlug,
 } from './githubUpdater';
 import { buildZipArchive } from './zipBuilder';
+import {
+  embedConfigIntoExe,
+  extractEmbeddedConfigFromExe,
+  isWindowsPeExecutable,
+} from './exePatcher';
+import fs from 'node:fs';
+import path from 'node:path';
 
 test('sampleTruncatedGaussian stays strictly inside [min, max] with variance', () => {
   let seed = 42;
@@ -204,3 +211,21 @@ test('generateDesktopBundle embeds pointguard84/VialGuard silently and hides rep
   assert.ok(bundle.githubWorkflowYml.includes('windows-latest'));
   assert.ok(bundle.githubWorkflowYml.includes('VialGuard.exe'));
 });
+
+test('exePatcher embeds and extracts live config trailer on compiled public/VialGuard.exe without corrupting PE header', () => {
+  const exePath = path.resolve(process.cwd(), 'public/VialGuard.exe');
+  assert.equal(fs.existsSync(exePath), true, 'public/VialGuard.exe must exist');
+
+  const rawExe = new Uint8Array(fs.readFileSync(exePath));
+  assert.equal(isWindowsPeExecutable(rawExe), true, 'Must start with MZ PE signature');
+
+  const patched1 = embedConfigIntoExe(rawExe, { targetProcess: 'MyGame.exe', hp: 55 });
+  assert.equal(isWindowsPeExecutable(patched1), true);
+  assert.deepEqual(extractEmbeddedConfigFromExe(patched1), { targetProcess: 'MyGame.exe', hp: 55 });
+
+  // Re-patching replaces the old trailer cleanly rather than stacking trailers
+  const patched2 = embedConfigIntoExe(patched1, { targetProcess: 'SecondGame.exe', hp: 40 });
+  assert.deepEqual(extractEmbeddedConfigFromExe(patched2), { targetProcess: 'SecondGame.exe', hp: 40 });
+  assert.ok(Math.abs(patched2.length - patched1.length) < 16);
+});
+
