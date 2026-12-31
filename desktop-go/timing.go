@@ -28,6 +28,13 @@ func SampleTruncatedGaussian(minMs, maxMs float64, rng *rand.Rand) float64 {
 	return math.Round(math.Max(low, math.Min(high, mean)))
 }
 
+// SampleMinPlusRandom100Ms takes the user's entered minimum ms value and automatically
+// adds a human-like randomized delay between 0 and 100 ms.
+func SampleMinPlusRandom100Ms(minMs int, rng *rand.Rand) float64 {
+	low := float64(maxInt(0, minMs))
+	return SampleTruncatedGaussian(low, low+float64(AutoRandomDelayMs), rng)
+}
+
 func EvaluateThreshold(reading *VitalReading, rule PotionRule) bool {
 	if reading == nil || !rule.Enabled {
 		return false

@@ -10,7 +10,8 @@ import (
 )
 
 const (
-	AppVersion           = "1.0.0"
+	AppVersion           = "1.1.0"
+	AutoRandomDelayMs    = 100
 	EmbeddedConfigMagic  = "VIALGUARD_CFG_V1" // 16 bytes
 	EmbeddedConfigFooter = "VGCFGEND"         // 8 bytes
 	MaxEmbeddedCfgBytes  = 256 * 1024
@@ -59,7 +60,9 @@ type AppConfig struct {
 	EmergencyStopKey  string            `json:"emergencyStopKey"`
 	LifeRule          PotionRule        `json:"lifeRule"`
 	ManaRule          PotionRule        `json:"manaRule"`
-	ROI               RoiRect           `json:"roi"`
+	LifeROI           RoiRect           `json:"lifeRoi"`
+	ManaROI           RoiRect           `json:"manaRoi"`
+	LegacyROI         *RoiRect          `json:"roi,omitempty"`
 	Recognition       RecognitionConfig `json:"recognition"`
 	Updater           UpdaterConfig     `json:"updater"`
 }
@@ -68,44 +71,50 @@ func DefaultConfig() AppConfig {
 	return AppConfig{
 		ProfileName:       "Standard-Profil",
 		TargetProcess:     "MeinSpiel.exe",
-		TargetWindowTitle: "Mein Spiel",
+		TargetWindowTitle: "",
 		PauseOnFocusLoss:  true,
-		EmergencyStopKey:  "F12",
+		EmergencyStopKey:  "F8",
 		LifeRule: PotionRule{
 			Enabled:            true,
 			Key:                "1",
 			ThresholdMode:      "percent",
-			ThresholdValue:     55,
-			CooldownMinMs:      1150,
-			CooldownMaxMs:      1650,
-			ReactionDelayMinMs: 38,
-			ReactionDelayMaxMs: 118,
-			KeyHoldMinMs:       28,
-			KeyHoldMaxMs:       72,
+			ThresholdValue:     60,
+			CooldownMinMs:      450,
+			CooldownMaxMs:      450 + AutoRandomDelayMs,
+			ReactionDelayMinMs: 0,
+			ReactionDelayMaxMs: AutoRandomDelayMs,
+			KeyHoldMinMs:       24,
+			KeyHoldMaxMs:       62,
 		},
 		ManaRule: PotionRule{
 			Enabled:            true,
 			Key:                "2",
 			ThresholdMode:      "percent",
-			ThresholdValue:     35,
-			CooldownMinMs:      1400,
-			CooldownMaxMs:      2100,
-			ReactionDelayMinMs: 45,
-			ReactionDelayMaxMs: 135,
-			KeyHoldMinMs:       30,
-			KeyHoldMaxMs:       76,
+			ThresholdValue:     30,
+			CooldownMinMs:      1200,
+			CooldownMaxMs:      1200 + AutoRandomDelayMs,
+			ReactionDelayMinMs: 0,
+			ReactionDelayMaxMs: AutoRandomDelayMs,
+			KeyHoldMinMs:       26,
+			KeyHoldMaxMs:       66,
 		},
-		ROI: RoiRect{
-			X:      24,
-			Y:      22,
-			Width:  248,
-			Height: 112,
+		LifeROI: RoiRect{
+			X:      40,
+			Y:      820,
+			Width:  230,
+			Height: 135,
+		},
+		ManaROI: RoiRect{
+			X:      1640,
+			Y:      820,
+			Width:  230,
+			Height: 135,
 		},
 		Recognition: RecognitionConfig{
 			PreprocessMode:     "adaptive-contrast",
 			LifeKeywords:       []string{"life", "leben", "hp", "lp", "health"},
 			ManaKeywords:       []string{"mana", "mp", "magicka", "sp"},
-			DiffThreshold:      2.5,
+			DiffThreshold:      2.0,
 			PollIntervalMs:     25,
 			AllowSwappedOrder:  true,
 			OcrNoiseCorrection: true,
@@ -117,8 +126,38 @@ func DefaultConfig() AppConfig {
 	}
 }
 
+// StripEmbeddedConfigTrailer returns the base PE executable bytes without any appended live config trailer.
+func StripEmbeddedConfigTrailer(exeBytes []byte) []byte {
+	footer := []byte(EmbeddedConfigFooter)
+	magic := []byte(EmbeddedConfigMagic)
+	minTrailerLen := len(magic) + 4 + 4 + len(footer)
+	if len(exeBytes) < minTrailerLen {
+		return exeBytes
+	}
+	if !bytes.Equal(exeBytes[len(exeBytes)-len(footer):], footer) {
+		return exeBytes
+	}
+	lenOffset := len(exeBytes) - len(footer) - 4
+	payloadLen := int(binary.BigEndian.Uint32(exeBytes[lenOffset : lenOffset+4]))
+	if payloadLen <= 0 || payloadLen > MaxEmbeddedCfgBytes {
+		return exeBytes
+	}
+	payloadStart := lenOffset - payloadLen
+	headerStart := payloadStart - 4 - len(magic)
+	if headerStart < 0 {
+		return exeBytes
+	}
+	if !bytes.Equal(exeBytes[headerStart:headerStart+len(magic)], magic) {
+		return exeBytes
+	}
+	headerLen := int(binary.BigEndian.Uint32(exeBytes[headerStart+len(magic) : payloadStart]))
+	if headerLen != payloadLen {
+		return exeBytes
+	}
+	return exeBytes[:headerStart]
+}
+
 // ExtractEmbeddedConfig reads a live JSON config trailer appended to the end of VialGuard.exe.
-// Binary format: [16-byte magic "VIALGUARD_CFG_V1"][4-byte uint32 BE jsonLen][UTF-8 JSON][4-byte uint32 BE jsonLen][8-byte footer "VGCFGEND"]
 func ExtractEmbeddedConfig(exeBytes []byte) (AppConfig, error) {
 	footer := []byte(EmbeddedConfigFooter)
 	magic := []byte(EmbeddedConfigMagic)
@@ -165,12 +204,43 @@ func normalizeConfig(cfg *AppConfig) {
 	if cfg.Updater.ExeAssetName == "" {
 		cfg.Updater.ExeAssetName = def.Updater.ExeAssetName
 	}
-	if cfg.ROI.Width < 16 {
-		cfg.ROI.Width = def.ROI.Width
+
+	// Backward compatibility if an older config.json only had "roi"
+	if cfg.LifeROI.Width < 16 || cfg.LifeROI.Height < 16 {
+		if cfg.LegacyROI != nil && cfg.LegacyROI.Width >= 16 && cfg.LegacyROI.Height >= 16 {
+			cfg.LifeROI = *cfg.LegacyROI
+		} else {
+			cfg.LifeROI = def.LifeROI
+		}
 	}
-	if cfg.ROI.Height < 16 {
-		cfg.ROI.Height = def.ROI.Height
+	if cfg.ManaROI.Width < 16 || cfg.ManaROI.Height < 16 {
+		if cfg.LegacyROI != nil && cfg.LegacyROI.Width >= 16 && cfg.LegacyROI.Height >= 16 {
+			cfg.ManaROI = *cfg.LegacyROI
+		} else {
+			cfg.ManaROI = def.ManaROI
+		}
 	}
+	cfg.LegacyROI = nil
+
+	// Enforce automatic +100ms random delay window above entered minimum
+	if cfg.LifeRule.CooldownMinMs < 0 {
+		cfg.LifeRule.CooldownMinMs = 0
+	}
+	cfg.LifeRule.CooldownMaxMs = cfg.LifeRule.CooldownMinMs + AutoRandomDelayMs
+	if cfg.ManaRule.CooldownMinMs < 0 {
+		cfg.ManaRule.CooldownMinMs = 0
+	}
+	cfg.ManaRule.CooldownMaxMs = cfg.ManaRule.CooldownMinMs + AutoRandomDelayMs
+
+	if cfg.LifeRule.ReactionDelayMaxMs <= cfg.LifeRule.ReactionDelayMinMs {
+		cfg.LifeRule.ReactionDelayMinMs = 0
+		cfg.LifeRule.ReactionDelayMaxMs = AutoRandomDelayMs
+	}
+	if cfg.ManaRule.ReactionDelayMaxMs <= cfg.ManaRule.ReactionDelayMinMs {
+		cfg.ManaRule.ReactionDelayMinMs = 0
+		cfg.ManaRule.ReactionDelayMaxMs = AutoRandomDelayMs
+	}
+
 	if cfg.Recognition.PollIntervalMs < 10 {
 		cfg.Recognition.PollIntervalMs = 25
 	}

@@ -34,6 +34,7 @@ var (
 	procDestroyWindow              = modUser32.NewProc("DestroyWindow")
 	procSetWindowPos               = modUser32.NewProc("SetWindowPos")
 	procLoadCursorW                = modUser32.NewProc("LoadCursorW")
+	procLoadImageW                 = modUser32.NewProc("LoadImageW")
 	procGetForegroundWindow        = modUser32.NewProc("GetForegroundWindow")
 	procGetWindowThreadProcessId   = modUser32.NewProc("GetWindowThreadProcessId")
 	procSendInput                  = modUser32.NewProc("SendInput")
@@ -114,6 +115,7 @@ const (
 	WM_ERASEBKGND     = 0x0014
 	WM_DRAWITEM       = 0x002B
 	WM_SETFONT        = 0x0030
+	WM_SETICON        = 0x0080
 	WM_KEYDOWN        = 0x0100
 	WM_COMMAND        = 0x0111
 	WM_CTLCOLOREDIT   = 0x0133
@@ -133,6 +135,11 @@ const (
 
 	IDC_ARROW = 32512
 	IDC_CROSS = 32515
+
+	IMAGE_ICON     = 1
+	ICON_SMALL     = 0
+	ICON_BIG       = 1
+	LR_DEFAULTSIZE = 0x0040
 
 	SM_CXSCREEN        = 0
 	SM_CYSCREEN        = 1
@@ -259,6 +266,40 @@ func utf16Ptr(s string) *uint16 {
 
 func rgb(r, g, b byte) uintptr {
 	return uintptr(r) | (uintptr(g) << 8) | (uintptr(b) << 16)
+}
+
+// LoadEmbeddedAppIcons loads the high-res 32x32 and 16x16 app icons embedded via rsrc_windows_amd64.syso.
+func LoadEmbeddedAppIcons(hInst uintptr) (bigIcon, smallIcon uintptr) {
+	for id := uintptr(1); id <= 12; id++ {
+		if bigIcon == 0 {
+			h, _, _ := procLoadImageW.Call(hInst, id, IMAGE_ICON, 32, 32, 0)
+			if h != 0 {
+				bigIcon = h
+			}
+		}
+		if smallIcon == 0 {
+			h, _, _ := procLoadImageW.Call(hInst, id, IMAGE_ICON, 16, 16, 0)
+			if h != 0 {
+				smallIcon = h
+			}
+		}
+		if bigIcon != 0 && smallIcon != 0 {
+			break
+		}
+	}
+	if bigIcon == 0 {
+		for id := uintptr(1); id <= 12; id++ {
+			h, _, _ := procLoadImageW.Call(hInst, id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE)
+			if h != 0 {
+				bigIcon = h
+				if smallIcon == 0 {
+					smallIcon = h
+				}
+				break
+			}
+		}
+	}
+	return bigIcon, smallIcon
 }
 
 func getSystemDPIScale() float64 {
@@ -588,7 +629,7 @@ func roiOverlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 	return r
 }
 
-func RunROISelectorOverlay(hInstance uintptr) (RoiRect, bool) {
+func RunROISelectorOverlay(hInstance uintptr, accentR, accentG, accentB byte, title string) (RoiRect, bool) {
 	className := utf16Ptr("VialGuardROIOverlay")
 	if !overlayClassRegistered {
 		crossCursor, _, _ := procLoadCursorW.Call(0, IDC_CROSS)
@@ -609,8 +650,8 @@ func RunROISelectorOverlay(hInstance uintptr) (RoiRect, bool) {
 	vh, _, _ := procGetSystemMetrics.Call(SM_CYVIRTUALSCREEN)
 
 	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(11, 13, 17))
-	boxBrush, _, _ := procCreateSolidBrush.Call(rgb(30, 64, 135))
-	brdBrush, _, _ := procCreateSolidBrush.Call(rgb(59, 130, 246))
+	boxBrush, _, _ := procCreateSolidBrush.Call(rgb(accentR/2, accentG/2, accentB/2))
+	brdBrush, _, _ := procCreateSolidBrush.Call(rgb(accentR, accentG, accentB))
 	defer procDeleteObject.Call(bgBrush)
 	defer procDeleteObject.Call(boxBrush)
 	defer procDeleteObject.Call(brdBrush)
@@ -624,10 +665,13 @@ func RunROISelectorOverlay(hInstance uintptr) (RoiRect, bool) {
 	}
 	defer func() { activeOverlay = nil }()
 
+	if title == "" {
+		title = "VialGuard Lesefenster"
+	}
 	hwnd, _, _ := procCreateWindowExW.Call(
 		WS_EX_TOPMOST|WS_EX_LAYERED,
 		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(utf16Ptr("VialGuard Lesefenster"))),
+		uintptr(unsafe.Pointer(utf16Ptr(title))),
 		WS_POPUP|WS_VISIBLE,
 		vx, vy, vw, vh,
 		0, 0, hInstance, 0,
@@ -653,9 +697,3 @@ func RunROISelectorOverlay(hInstance uintptr) (RoiRect, bool) {
 	return activeOverlay.result, activeOverlay.selected
 }
 
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}

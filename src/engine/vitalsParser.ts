@@ -5,13 +5,21 @@ import type { ParsedVitals, RecognitionConfig, ThresholdMode, VitalReading } fro
  * caused by complex, textured, or brightly lit game backgrounds.
  */
 export function normalizeNumericOcrToken(raw: string): string {
-  return raw
+  let out = raw
     .replace(/[OoQq]/g, '0')
     .replace(/[Il|!]/g, '1')
     .replace(/[Ss]/g, '5')
     .replace(/[Bb]/g, '8')
-    .replace(/[Zz]/g, '2')
-    .replace(/[,]/g, '.');
+    .replace(/[Zz]/g, '2');
+
+  // Strip German/US thousands separators like 2.181 or 12,450 while keeping decimals like 38.5%
+  for (let i = 0; i < 3; i++) {
+    const next = out.replace(/(\d)[.,](\d{3})(?=$|[^0-9])/g, '$1$2');
+    if (next === out) break;
+    out = next;
+  }
+
+  return out.replace(/[,]/g, '.');
 }
 
 interface ExtractedNumberPair {

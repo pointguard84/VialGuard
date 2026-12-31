@@ -15,6 +15,7 @@ import { generateDesktopBundle } from './desktopGenerator';
 import {
   compareSemver,
   evaluateGithubReleasePayload,
+  evaluateMainBranchExeListing,
   isTrustedGithubDownloadUrl,
   normalizeGithubRepoSlug,
 } from './githubUpdater';
@@ -94,11 +95,22 @@ test('parseVitalsFromLines handles varying line order, noise rows, and OCR artif
   assert.equal(parsed.mana?.lineIndex, 1);
 });
 
-test('parseVitalsFromLines supports percentage-only HUD lines and OCR normalization', () => {
+test('parseVitalsFromLines supports percentage-only HUD lines, German thousands separators, and OCR normalization', () => {
   assert.equal(normalizeNumericOcrToken('4O%'), '40%');
+  assert.equal(normalizeNumericOcrToken('2.181/2.181'), '2181/2181');
+  assert.equal(normalizeNumericOcrToken('38.5%'), '38.5%');
   const parsed = parseVitalsFromLines(['HP: 38.5%', 'MP 72%'], DEFAULT_CONFIG.recognition);
   assert.equal(parsed.life?.percent, 38.5);
   assert.equal(parsed.mana?.percent, 72);
+
+  const poeParsed = parseVitalsFromLines(
+    ['Life 2.181/2.181', 'Shield 311/311', 'Mana 462/462', 'Spirit 10/100'],
+    DEFAULT_CONFIG.recognition
+  );
+  assert.equal(poeParsed.life?.current, 2181);
+  assert.equal(poeParsed.life?.max, 2181);
+  assert.equal(poeParsed.mana?.current, 462);
+  assert.equal(poeParsed.mana?.max, 462);
 });
 
 test('evaluateThreshold works in both percent and absolute modes', () => {
@@ -174,6 +186,25 @@ test('githubUpdater validates repo slugs, trusted URLs, semver comparison, and r
   assert.equal(check.latestVersion, '1.2.0');
   assert.equal(check.exeFileName, 'VialGuard.exe');
   assert.ok(check.exeDownloadUrl?.endsWith('VialGuard.exe'));
+
+  const branchUpdate = evaluateMainBranchExeListing(
+    [
+      {
+        name: 'VialGuard.exe',
+        path: 'public/VialGuard.exe',
+        sha: '4a7e8337ad7a85495dddd6377c60231d972967da',
+        size: 6208000,
+        download_url: 'https://raw.githubusercontent.com/pointguard84/VialGuard/main/public/VialGuard.exe',
+        type: 'file',
+      },
+    ],
+    '1.1.0',
+    '1.0.0',
+    'VialGuard.exe'
+  );
+  assert.equal(branchUpdate.status, 'update-available');
+  assert.equal(branchUpdate.latestVersion, '1.1.0');
+  assert.ok(branchUpdate.exeDownloadUrl?.includes('raw.githubusercontent.com'));
 });
 
 test('buildZipArchive produces valid PKZIP binary headers containing all files', () => {
@@ -204,6 +235,10 @@ test('generateDesktopBundle embeds pointguard84/VialGuard silently and hides rep
 
   assert.equal(parsedJson.targetProcess, 'EldenGame.exe');
   assert.equal('githubRepo' in parsedJson.updater, false);
+  assert.ok(parsedJson.lifeRoi && typeof parsedJson.lifeRoi.x === 'number');
+  assert.ok(parsedJson.manaRoi && typeof parsedJson.manaRoi.x === 'number');
+  assert.equal(parsedJson.lifeRule.cooldownMaxMs, parsedJson.lifeRule.cooldownMinMs + 100);
+  assert.equal(parsedJson.manaRule.cooldownMaxMs, parsedJson.manaRule.cooldownMinMs + 100);
   assert.ok(bundle.pythonApp.includes('class AppAutoUpdater'));
   assert.ok(bundle.pythonApp.includes('_UPDATE_SOURCE_REPO = "pointguard84/VialGuard"'));
   assert.equal(bundle.pythonApp.includes('GitHub Repo (Updater)'), false);
@@ -212,20 +247,25 @@ test('generateDesktopBundle embeds pointguard84/VialGuard silently and hides rep
   assert.ok(bundle.githubWorkflowYml.includes('VialGuard.exe'));
 });
 
-test('exePatcher embeds and extracts live config trailer on compiled public/VialGuard.exe without corrupting PE header', () => {
+test('exePatcher embeds and extracts dual-ROI live config trailer on compiled public/VialGuard.exe without corrupting PE header', () => {
   const exePath = path.resolve(process.cwd(), 'public/VialGuard.exe');
   assert.equal(fs.existsSync(exePath), true, 'public/VialGuard.exe must exist');
 
   const rawExe = new Uint8Array(fs.readFileSync(exePath));
   assert.equal(isWindowsPeExecutable(rawExe), true, 'Must start with MZ PE signature');
 
-  const patched1 = embedConfigIntoExe(rawExe, { targetProcess: 'MyGame.exe', hp: 55 });
+  const payload1 = {
+    targetProcess: 'PathOfExileSteam.exe',
+    lifeRoi: { x: 40, y: 980, width: 230, height: 140 },
+    manaRoi: { x: 1620, y: 980, width: 230, height: 110 },
+  };
+  const patched1 = embedConfigIntoExe(rawExe, payload1);
   assert.equal(isWindowsPeExecutable(patched1), true);
-  assert.deepEqual(extractEmbeddedConfigFromExe(patched1), { targetProcess: 'MyGame.exe', hp: 55 });
+  assert.deepEqual(extractEmbeddedConfigFromExe(patched1), payload1);
 
   // Re-patching replaces the old trailer cleanly rather than stacking trailers
   const patched2 = embedConfigIntoExe(patched1, { targetProcess: 'SecondGame.exe', hp: 40 });
   assert.deepEqual(extractEmbeddedConfigFromExe(patched2), { targetProcess: 'SecondGame.exe', hp: 40 });
-  assert.ok(Math.abs(patched2.length - patched1.length) < 16);
+  assert.ok(Math.abs(patched2.length - patched1.length) < 120);
 });
 

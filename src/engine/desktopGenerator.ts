@@ -1,4 +1,4 @@
-import { FIXED_GITHUB_REPO, type AppConfig } from './types';
+import { AUTO_RANDOM_DELAY_MS, FIXED_GITHUB_REPO, type AppConfig } from './types';
 
 export interface DesktopExportBundle {
   pythonApp: string;
@@ -12,7 +12,7 @@ export interface DesktopExportBundle {
  * Builds the user-visible configuration object (intentionally omits the private update repository slug).
  */
 export function buildUserConfigPayload(config: AppConfig): Record<string, unknown> {
-  const safeVersion = config.updater.currentVersion.trim() || '1.0.0';
+  const safeVersion = config.updater.currentVersion.trim() || '1.1.0';
   const safeExeName = (config.updater.exeAssetName.trim() || 'VialGuard.exe').replace(
     /[^A-Za-z0-9_.-]/g,
     ''
@@ -24,9 +24,20 @@ export function buildUserConfigPayload(config: AppConfig): Record<string, unknow
     targetWindowTitle: config.targetWindowTitle,
     pauseOnFocusLoss: config.pauseOnFocusLoss,
     emergencyStopKey: config.emergencyStopKey,
-    roi: config.roi,
-    lifeRule: config.lifeRule,
-    manaRule: config.manaRule,
+    lifeRoi: config.lifeRoi,
+    manaRoi: config.manaRoi,
+    lifeRule: {
+      ...config.lifeRule,
+      cooldownMaxMs: config.lifeRule.cooldownMinMs + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
+    },
+    manaRule: {
+      ...config.manaRule,
+      cooldownMaxMs: config.manaRule.cooldownMinMs + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
+    },
     recognition: config.recognition,
     updater: {
       currentVersion: safeVersion,
@@ -592,8 +603,7 @@ class PotionMonitorEngine:
     def stop(self):
         self.running = False
 
-    def _grab_roi(self, sct: mss.mss) -> Optional[np.ndarray]:
-        roi = self.cfg["roi"]
+    def _grab_roi(self, sct: mss.mss, roi: dict) -> Optional[np.ndarray]:
         left, top = int(roi["x"]), int(roi["y"])
         width, height = max(16, int(roi["width"])), max(16, int(roi["height"]))
         if self.camera is not None:
@@ -621,38 +631,36 @@ class PotionMonitorEngine:
                     time.sleep(0.08)
                     continue
 
-                frame = self._grab_roi(sct)
-                if frame is None:
+                life_frame = self._grab_roi(sct, self.cfg.get("lifeRoi", DEFAULT_CONFIG["lifeRoi"]))
+                mana_frame = self._grab_roi(sct, self.cfg.get("manaRoi", DEFAULT_CONFIG["manaRoi"]))
+                if life_frame is None and mana_frame is None:
                     time.sleep(poll_s)
                     continue
 
-                diff_thresh = float(self.cfg["recognition"].get("diffThreshold", 2.5))
-                if self.prev_frame is not None and self.prev_frame.shape == frame.shape:
-                    if float(np.mean(cv2.absdiff(frame, self.prev_frame))) < diff_thresh:
-                        time.sleep(poll_s)
-                        continue
-                self.prev_frame = frame.copy()
-
-                processed = preprocess_roi_for_ocr(
-                    frame, self.cfg["recognition"].get("preprocessMode", "adaptive-contrast")
-                )
                 lines: List[str] = []
+                mode = self.cfg["recognition"].get("preprocessMode", "adaptive-contrast")
                 if self.ocr is not None:
-                    result, _ = self.ocr(processed)
-                    if result:
-                        lines = [entry[1] for entry in result]
+                    for frm in (life_frame, mana_frame):
+                        if frm is None:
+                            continue
+                        processed = preprocess_roi_for_ocr(frm, mode)
+                        result, _ = self.ocr(processed)
+                        if result:
+                            lines.extend(entry[1] for entry in result)
 
                 life, mana = parse_vitals(lines, self.cfg["recognition"])
                 now = time.monotonic()
 
                 life_rule = self.cfg["lifeRule"]
                 if life_rule.get("enabled") and now >= self.life_cd_until and is_below_threshold(life, life_rule):
-                    self.life_cd_until = now + (sample_human_ms(life_rule["cooldownMinMs"], life_rule["cooldownMaxMs"]) / 1000.0)
+                    cd_min = int(life_rule["cooldownMinMs"])
+                    self.life_cd_until = now + (sample_human_ms(cd_min, cd_min + 100) / 1000.0)
                     threading.Thread(target=self._trigger_async, args=(life_rule,), daemon=True).start()
 
                 mana_rule = self.cfg["manaRule"]
                 if mana_rule.get("enabled") and now >= self.mana_cd_until and is_below_threshold(mana, mana_rule):
-                    self.mana_cd_until = now + (sample_human_ms(mana_rule["cooldownMinMs"], mana_rule["cooldownMaxMs"]) / 1000.0)
+                    cd_min = int(mana_rule["cooldownMinMs"])
+                    self.mana_cd_until = now + (sample_human_ms(cd_min, cd_min + 100) / 1000.0)
                     threading.Thread(target=self._trigger_async, args=(mana_rule,), daemon=True).start()
 
                 hp_str = f"{life.current:.0f}" + (f"/{life.maximum:.0f}" if life.maximum else "") if life else "--"

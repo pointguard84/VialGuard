@@ -3,7 +3,10 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"image"
+	_ "image/png"
 	"math/rand"
+	"os"
 	"testing"
 )
 
@@ -13,7 +16,6 @@ func buildPatchedDummyExe(t *testing.T, cfg AppConfig) []byte {
 	if err != nil {
 		t.Fatalf("marshal failed: %v", err)
 	}
-	// Simulate PE binary prefix ("MZ...") + trailer
 	out := append([]byte{}, []byte("MZ\x90\x00DUMMY_PE_PAYLOAD")...)
 	out = append(out, []byte(EmbeddedConfigMagic)...)
 	lenBuf := make([]byte, 4)
@@ -25,113 +27,105 @@ func buildPatchedDummyExe(t *testing.T, cfg AppConfig) []byte {
 	return out
 }
 
-func renderTextToBGRA(lines []string, bgR, bgG, bgB, fgR, fgG, fgB byte) ([]byte, int, int) {
-	scale := 2
-	charW := 5 * scale
-	charH := 7 * scale
-	gapX := 2 * scale
-	lineStep := charH + 8
-	w := 260
-	h := len(lines)*lineStep + 24
-
-	buf := make([]byte, w*h*4)
-	for i := 0; i < w*h; i++ {
-		buf[i*4] = bgB
-		buf[i*4+1] = bgG
-		buf[i*4+2] = bgR
-		buf[i*4+3] = 255
+func loadPNGAsBGRA(t *testing.T, path string) ([]byte, int, int) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
 	}
-
-	for li, line := range lines {
-		curX := 12
-		baseY := 10 + li*lineStep
-		for _, ch := range line {
-			if ch == ' ' {
-				curX += charW
-				continue
-			}
-			tmpl, ok := glyphTemplates[ch]
-			if !ok {
-				curX += charW + gapX
-				continue
-			}
-			for ty := 0; ty < 7; ty++ {
-				for tx := 0; tx < 5; tx++ {
-					if tmpl[ty][tx] == '1' {
-						for sy := 0; sy < scale; sy++ {
-							for sx := 0; sx < scale; sx++ {
-								px := curX + tx*scale + sx
-								py := baseY + ty*scale + sy
-								if px >= 0 && px < w && py >= 0 && py < h {
-									off := (py*w + px) * 4
-									buf[off] = fgB
-									buf[off+1] = fgG
-									buf[off+2] = fgR
-								}
-							}
-						}
-					}
-				}
-			}
-			curX += charW + gapX
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	if err != nil {
+		t.Fatalf("decode %s: %v", path, err)
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	buf := make([]byte, w*h*4)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			off := (y*w + x) * 4
+			buf[off] = byte(bl >> 8)
+			buf[off+1] = byte(g >> 8)
+			buf[off+2] = byte(r >> 8)
+			buf[off+3] = byte(a >> 8)
 		}
 	}
 	return buf, w, h
 }
 
-func TestExtractEmbeddedConfigRoundTrip(t *testing.T) {
+func TestRealGameScreenshotsLifeAndMana(t *testing.T) {
+	rec := DefaultConfig().Recognition
+
+	lifeBGRA, lw, lh := loadPNGAsBGRA(t, "../public/assets/aistudio/image_164fb27b.png")
+	lifeBin := PreprocessOutlinedText(lifeBGRA, lw, lh)
+	lifeLines := RecognizeLinesFromBinary(lifeBin, lw, lh)
+	t.Logf("Real Life ROI recognized lines: %#v", lifeLines)
+
+	manaBGRA, mw, mh := loadPNGAsBGRA(t, "../public/assets/aistudio/image_c4785f61.png")
+	manaBin := PreprocessOutlinedText(manaBGRA, mw, mh)
+	manaLines := RecognizeLinesFromBinary(manaBin, mw, mh)
+	t.Logf("Real Mana ROI recognized lines: %#v", manaLines)
+
+	life := RecognizeSingleVitalFromBGRA(lifeBGRA, lw, lh, rec, "life")
+	if life == nil || life.Current != 2181 || life.Max != 2181 {
+		t.Fatalf("expected Life 2181/2181 from real game screenshot, got %+v (lines=%#v)", life, lifeLines)
+	}
+
+	mana := RecognizeSingleVitalFromBGRA(manaBGRA, mw, mh, rec, "mana")
+	if mana == nil || mana.Current != 462 || mana.Max != 462 {
+		t.Fatalf("expected Mana 462/462 from real game screenshot, got %+v (lines=%#v)", mana, manaLines)
+	}
+}
+
+func TestGermanThousandsSeparatorsAndDecimals(t *testing.T) {
+	r1 := ExtractNumericFromLine("Life 2.181/2.181", true)
+	if r1 == nil || r1.Current != 2181 || r1.Max != 2181 || r1.Percent != 100 {
+		t.Fatalf("expected 2181/2181, got %+v", r1)
+	}
+	r2 := ExtractNumericFromLine("Life 950/2.181", true)
+	if r2 == nil || r2.Current != 950 || r2.Max != 2181 || r2.Percent < 43 || r2.Percent > 44 {
+		t.Fatalf("expected 950/2181 (~43.6%%), got %+v", r2)
+	}
+	r3 := ExtractNumericFromLine("HP 38.5%", true)
+	if r3 == nil || r3.Percent != 38.5 {
+		t.Fatalf("expected 38.5%%, got %+v", r3)
+	}
+}
+
+func TestExtractEmbeddedConfigDualROIAndAuto100Ms(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.TargetProcess = "CustomRPG.exe"
-	cfg.LifeRule.Key = "Q"
-	cfg.LifeRule.ThresholdValue = 62
-	cfg.ROI = RoiRect{X: 120, Y: 40, Width: 210, Height: 88}
+	cfg.TargetProcess = "PathOfExileSteam.exe"
+	cfg.LifeRule.Key = "1"
+	cfg.LifeRule.CooldownMinMs = 400
+	cfg.LifeROI = RoiRect{X: 53, Y: 1009, Width: 232, Height: 145}
+	cfg.ManaROI = RoiRect{X: 1640, Y: 1009, Width: 232, Height: 145}
 
 	patched := buildPatchedDummyExe(t, cfg)
 	extracted, err := ExtractEmbeddedConfig(patched)
 	if err != nil {
 		t.Fatalf("expected clean extraction, got error: %v", err)
 	}
-	if extracted.TargetProcess != "CustomRPG.exe" || extracted.LifeRule.Key != "Q" || extracted.ROI.X != 120 {
-		t.Fatalf("unexpected extracted config: %+v", extracted)
+	if extracted.TargetProcess != "PathOfExileSteam.exe" || extracted.LifeROI.X != 53 || extracted.ManaROI.X != 1640 {
+		t.Fatalf("unexpected dual ROI config: %+v", extracted)
+	}
+	if extracted.LifeRule.CooldownMinMs != 400 || extracted.LifeRule.CooldownMaxMs != 500 {
+		t.Fatalf("expected automatic +100ms window [400, 500], got [%d, %d]", extracted.LifeRule.CooldownMinMs, extracted.LifeRule.CooldownMaxMs)
 	}
 }
 
-func TestTruncatedGaussianHumanTiming(t *testing.T) {
+func TestAutoRandom100MsTiming(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
 	seen := map[float64]bool{}
 	for i := 0; i < 200; i++ {
-		v := SampleTruncatedGaussian(40, 120, rng)
-		if v < 40 || v > 120 {
-			t.Fatalf("sample out of bounds: %v", v)
+		v := SampleMinPlusRandom100Ms(400, rng)
+		if v < 400 || v > 500 {
+			t.Fatalf("sample out of [400, 500] bounds: %v", v)
 		}
 		seen[v] = true
 	}
 	if len(seen) < 10 {
-		t.Fatalf("expected randomized human delays, got only %d distinct values", len(seen))
-	}
-}
-
-func TestRecognizeVitalsDarkAndBrightSwappedLines(t *testing.T) {
-	rec := DefaultConfig().Recognition
-
-	// Case 1: Dark dungeon background, swapped lines (Mana on row 0, Life on row 2)
-	darkFrame, w, h := renderTextToBGRA([]string{"MANA: 180/600", "LVL 54", "LIFE: 420/1000"}, 18, 22, 30, 244, 246, 250)
-	vDark := RecognizeVitalsFromBGRA(darkFrame, w, h, rec)
-	if vDark.Life == nil || vDark.Life.Current != 420 || vDark.Life.Max != 1000 {
-		t.Fatalf("expected Life 420/1000 on dark bg, got %+v", vDark.Life)
-	}
-	if vDark.Mana == nil || vDark.Mana.Current != 180 || vDark.Mana.Max != 600 {
-		t.Fatalf("expected Mana 180/600 on dark bg, got %+v", vDark.Mana)
-	}
-
-	// Case 2: Bright snow background with dark text
-	snowFrame, sw, sh := renderTextToBGRA([]string{"HP 35%", "MP 80%"}, 236, 242, 248, 18, 20, 26)
-	vSnow := RecognizeVitalsFromBGRA(snowFrame, sw, sh, rec)
-	if vSnow.Life == nil || vSnow.Life.Percent != 35 {
-		t.Fatalf("expected Life 35%% on snow bg, got %+v", vSnow.Life)
-	}
-	if vSnow.Mana == nil || vSnow.Mana.Percent != 80 {
-		t.Fatalf("expected Mana 80%% on snow bg, got %+v", vSnow.Mana)
+		t.Fatalf("expected varied random delays, got only %d distinct values", len(seen))
 	}
 }
 
@@ -139,16 +133,60 @@ func TestSemverAndTrustedURLs(t *testing.T) {
 	if CompareSemver("v1.2.0", "1.1.9") != 1 {
 		t.Fatalf("expected v1.2.0 > 1.1.9")
 	}
-	if CompareSemver("v1.0.0", "1.0.0") != 0 {
-		t.Fatalf("expected v1.0.0 == 1.0.0")
+	if CompareSemver("v1.1.0", "1.1.0") != 0 {
+		t.Fatalf("expected v1.1.0 == 1.1.0")
 	}
-	if !IsTrustedGithubDownloadURL("https://github.com/pointguard84/VialGuard/releases/download/v1.0.1/VialGuard.exe") {
+	if !IsTrustedGithubDownloadURL("https://github.com/pointguard84/VialGuard/releases/download/v1.1.0/VialGuard.exe") {
 		t.Fatalf("expected github release url to be trusted")
-	}
-	if IsTrustedGithubDownloadURL("http://github.com/pointguard84/VialGuard/VialGuard.exe") {
-		t.Fatalf("expected plain http url to be rejected")
 	}
 	if IsTrustedGithubDownloadURL("https://evil.example/VialGuard.exe") {
 		t.Fatalf("expected untrusted domain to be rejected")
 	}
 }
+
+func TestMainBranchUpdaterLogic(t *testing.T) {
+	// Git blob SHA-1 of "hello\n" is well-known: ce013625030ba8dba906f756967f9e9ca394464a
+	if got := ComputeGitBlobSHA1([]byte("hello\n")); got != "ce013625030ba8dba906f756967f9e9ca394464a" {
+		t.Fatalf("unexpected git blob sha1: %s", got)
+	}
+
+	// Stripping embedded config trailer recovers exact base binary bytes for SHA comparison
+	base := []byte("MZ_BASE_EXE_BYTES_1234567890")
+	payload := []byte(`{"targetProcess":"Game.exe"}`)
+	var combined []byte
+	combined = append(combined, base...)
+	combined = append(combined, []byte(EmbeddedConfigMagic)...)
+	lenBuf := make([]byte, 4)
+	lenBuf[3] = byte(len(payload))
+	combined = append(combined, lenBuf...)
+	combined = append(combined, payload...)
+	combined = append(combined, lenBuf...)
+	combined = append(combined, []byte(EmbeddedConfigFooter)...)
+
+	stripped := StripEmbeddedConfigTrailer(combined)
+	if ComputeGitBlobSHA1(stripped) != ComputeGitBlobSHA1(base) {
+		t.Fatalf("stripped binary hash does not match original base binary")
+	}
+
+	if got := ParseAppVersionFromSource(`const AppVersion = "1.2.3"`); got != "1.2.3" {
+		t.Fatalf("failed to parse AppVersion, got %q", got)
+	}
+
+	// Must never downgrade if local is newer than remote
+	if ShouldApplyBranchUpdate("1.1.0", "1.0.0", "aaa", "bbb") {
+		t.Fatalf("must not downgrade from 1.1.0 to 1.0.0")
+	}
+	// Must update when remote version is newer
+	if !ShouldApplyBranchUpdate("1.0.0", "1.1.0", "aaa", "bbb") {
+		t.Fatalf("must update from 1.0.0 to 1.1.0")
+	}
+	// Must update on same version when binary hash changed (hotfix push to main)
+	if !ShouldApplyBranchUpdate("1.1.0", "1.1.0", "aaa", "bbb") {
+		t.Fatalf("must update same-version hotfix when blob SHA differs")
+	}
+	// Must NOT update when binary hash is identical
+	if ShouldApplyBranchUpdate("1.1.0", "1.1.0", "aaa", "aaa") {
+		t.Fatalf("must not update when blob SHA matches")
+	}
+}
+

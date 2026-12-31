@@ -15,7 +15,10 @@ export type SceneBackground =
 
 export type WorkspaceTab = 'config' | 'vision' | 'export';
 
+export type RoiTarget = 'life' | 'mana';
+
 export const FIXED_GITHUB_REPO = 'pointguard84/VialGuard';
+export const AUTO_RANDOM_DELAY_MS = 100;
 
 export interface UpdaterConfig {
   currentVersion: string;
@@ -60,7 +63,8 @@ export interface AppConfig {
   emergencyStopKey: string;
   lifeRule: PotionRule;
   manaRule: PotionRule;
-  roi: RoiRect;
+  lifeRoi: RoiRect;
+  manaRoi: RoiRect;
   recognition: RecognitionConfig;
   updater: UpdaterConfig;
 }
@@ -100,9 +104,9 @@ export const DEFAULT_CONFIG: AppConfig = {
     thresholdMode: 'percent',
     thresholdValue: 55,
     cooldownMinMs: 1150,
-    cooldownMaxMs: 1650,
-    reactionDelayMinMs: 38,
-    reactionDelayMaxMs: 118,
+    cooldownMaxMs: 1150 + AUTO_RANDOM_DELAY_MS,
+    reactionDelayMinMs: 0,
+    reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
     keyHoldMinMs: 28,
     keyHoldMaxMs: 72,
   },
@@ -112,17 +116,23 @@ export const DEFAULT_CONFIG: AppConfig = {
     thresholdMode: 'percent',
     thresholdValue: 35,
     cooldownMinMs: 1400,
-    cooldownMaxMs: 2100,
-    reactionDelayMinMs: 45,
-    reactionDelayMaxMs: 135,
+    cooldownMaxMs: 1400 + AUTO_RANDOM_DELAY_MS,
+    reactionDelayMinMs: 0,
+    reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
     keyHoldMinMs: 30,
     keyHoldMaxMs: 76,
   },
-  roi: {
-    x: 24,
-    y: 22,
-    width: 248,
-    height: 112,
+  lifeRoi: {
+    x: 22,
+    y: 26,
+    width: 226,
+    height: 102,
+  },
+  manaRoi: {
+    x: 392,
+    y: 26,
+    width: 226,
+    height: 102,
   },
   recognition: {
     preprocessMode: 'adaptive-contrast',
@@ -134,7 +144,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     ocrNoiseCorrection: true,
   },
   updater: {
-    currentVersion: '1.0.0',
+    currentVersion: '1.1.0',
     exeAssetName: 'VialGuard.exe',
   },
 };
@@ -147,10 +157,10 @@ export const PRESET_PROFILES: Record<string, Partial<AppConfig>> = {
       key: '1',
       thresholdMode: 'percent',
       thresholdValue: 65,
-      cooldownMinMs: 650,
-      cooldownMaxMs: 980,
-      reactionDelayMinMs: 24,
-      reactionDelayMaxMs: 78,
+      cooldownMinMs: 400,
+      cooldownMaxMs: 400 + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
       keyHoldMinMs: 22,
       keyHoldMaxMs: 56,
     },
@@ -160,9 +170,9 @@ export const PRESET_PROFILES: Record<string, Partial<AppConfig>> = {
       thresholdMode: 'percent',
       thresholdValue: 30,
       cooldownMinMs: 900,
-      cooldownMaxMs: 1450,
-      reactionDelayMinMs: 35,
-      reactionDelayMaxMs: 95,
+      cooldownMaxMs: 900 + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
       keyHoldMinMs: 24,
       keyHoldMaxMs: 62,
     },
@@ -175,9 +185,9 @@ export const PRESET_PROFILES: Record<string, Partial<AppConfig>> = {
       thresholdMode: 'percent',
       thresholdValue: 45,
       cooldownMinMs: 2400,
-      cooldownMaxMs: 3300,
-      reactionDelayMinMs: 65,
-      reactionDelayMaxMs: 165,
+      cooldownMaxMs: 2400 + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
       keyHoldMinMs: 34,
       keyHoldMaxMs: 85,
     },
@@ -187,9 +197,9 @@ export const PRESET_PROFILES: Record<string, Partial<AppConfig>> = {
       thresholdMode: 'percent',
       thresholdValue: 25,
       cooldownMinMs: 3000,
-      cooldownMaxMs: 4200,
-      reactionDelayMinMs: 75,
-      reactionDelayMaxMs: 185,
+      cooldownMaxMs: 3000 + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
       keyHoldMinMs: 34,
       keyHoldMaxMs: 85,
     },
@@ -202,9 +212,9 @@ export const PRESET_PROFILES: Record<string, Partial<AppConfig>> = {
       thresholdMode: 'absolute',
       thresholdValue: 450,
       cooldownMinMs: 1100,
-      cooldownMaxMs: 1600,
-      reactionDelayMinMs: 35,
-      reactionDelayMaxMs: 110,
+      cooldownMaxMs: 1100 + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
       keyHoldMinMs: 26,
       keyHoldMaxMs: 68,
     },
@@ -214,9 +224,9 @@ export const PRESET_PROFILES: Record<string, Partial<AppConfig>> = {
       thresholdMode: 'absolute',
       thresholdValue: 200,
       cooldownMinMs: 1500,
-      cooldownMaxMs: 2200,
-      reactionDelayMinMs: 45,
-      reactionDelayMaxMs: 130,
+      cooldownMaxMs: 1500 + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
       keyHoldMinMs: 28,
       keyHoldMaxMs: 70,
     },

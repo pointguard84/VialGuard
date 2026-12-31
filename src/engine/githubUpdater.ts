@@ -78,6 +78,15 @@ interface RawGithubRelease {
   assets?: RawGithubAsset[];
 }
 
+interface RawGithubContentEntry {
+  name?: string;
+  path?: string;
+  sha?: string;
+  size?: number;
+  download_url?: string | null;
+  type?: string;
+}
+
 /**
  * Pure parser for a GitHub Releases API response payload.
  */
@@ -109,7 +118,7 @@ export function evaluateGithubReleasePayload(
       exeSizeBytes: null,
       releaseUrl: payload.html_url ?? null,
       publishedAt: null,
-      message: 'Noch kein GitHub-Release gefunden.',
+      message: 'Noch keine neue Version veröffentlicht.',
     };
   }
 
@@ -123,13 +132,65 @@ export function evaluateGithubReleasePayload(
     releaseUrl: payload.html_url ?? null,
     publishedAt: payload.published_at ?? null,
     message: hasNewer
-      ? `Neue Version v${latestVersion} auf GitHub verfügbar.`
-      : `Aktuell (v${latestVersion} ist installiert).`,
+      ? `Neue Version v${latestVersion} verfügbar.`
+      : `Bereits aktuell (v${latestVersion}).`,
   };
 }
 
 /**
- * Checks the real GitHub Releases API for the user's configured repository.
+ * Evaluates a main-branch public/ directory listing (used when updates are pushed directly to main).
+ */
+export function evaluateMainBranchExeListing(
+  entries: RawGithubContentEntry[],
+  remoteVersion: string | null,
+  currentVersion: string,
+  preferredExeName: string
+): GithubReleaseCheck {
+  const targetLower = preferredExeName.trim().toLowerCase();
+  const exeEntry =
+    entries.find((e) => e.type === 'file' && (e.name ?? '').toLowerCase() === targetLower) ??
+    entries.find((e) => e.type === 'file' && (e.name ?? '').toLowerCase().endsWith('.exe')) ??
+    null;
+
+  if (!exeEntry) {
+    return {
+      status: 'no-release',
+      currentVersion,
+      latestVersion: null,
+      exeDownloadUrl: null,
+      exeFileName: null,
+      exeSizeBytes: null,
+      releaseUrl: null,
+      publishedAt: null,
+      message: 'Aktuell ist noch keine neue Version veröffentlicht.',
+    };
+  }
+
+  const rawUrl = exeEntry.download_url ?? null;
+  const exeDownloadUrl = rawUrl && isTrustedGithubDownloadUrl(rawUrl) ? rawUrl : null;
+  const cleanRemote = remoteVersion?.trim().replace(/^v/i, '') || null;
+  const shortSha = (exeEntry.sha ?? '').slice(0, 7);
+  const latestLabel = cleanRemote || (shortSha ? `Build ${shortSha}` : currentVersion);
+  const hasNewer = cleanRemote !== null && compareSemver(cleanRemote, currentVersion) > 0;
+
+  return {
+    status: hasNewer ? 'update-available' : 'up-to-date',
+    currentVersion,
+    latestVersion: latestLabel,
+    exeDownloadUrl,
+    exeFileName: exeEntry.name ?? preferredExeName,
+    exeSizeBytes: typeof exeEntry.size === 'number' ? exeEntry.size : null,
+    releaseUrl: null,
+    publishedAt: null,
+    message: hasNewer
+      ? `Neue Version v${latestLabel} verfügbar.`
+      : `Bereits aktuell (v${currentVersion.replace(/^v/i, '')}).`,
+  };
+}
+
+/**
+ * Checks GitHub Releases first and automatically falls back to public/VialGuard.exe on main
+ * so pushes to main work immediately without requiring manual GitHub Release tags.
  */
 export async function checkGithubLatestRelease(
   repoInput: string,
@@ -147,16 +208,56 @@ export async function checkGithubLatestRelease(
       exeSizeBytes: null,
       releaseUrl: null,
       publishedAt: null,
-      message: 'Ungültiges Format. Bitte „benutzer/repository“ angeben.',
+      message: 'Update-Quelle ungültig.',
     };
   }
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${slug}/releases/latest`, {
+    const res = await fetch(`https://api.github.com/repos/${slug}/releases?per_page=1`, {
       headers: { Accept: 'application/vnd.github+json' },
     });
 
-    if (res.status === 404) {
+    if (res.ok) {
+      const releases = (await res.json()) as RawGithubRelease[];
+      if (Array.isArray(releases) && releases.length > 0) {
+        const evaluated = evaluateGithubReleasePayload(releases[0], currentVersion, preferredExeName);
+        if (evaluated.status === 'update-available' || evaluated.exeDownloadUrl) {
+          return evaluated;
+        }
+      }
+    }
+
+    // Fallback: inspect public/ directory on main branch (works immediately after pushing to main)
+    const dirRes = await fetch(`https://api.github.com/repos/${slug}/contents/public?ref=main`, {
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+
+    if (dirRes.ok) {
+      const entries = (await dirRes.json()) as RawGithubContentEntry[];
+      let remoteVersion: string | null = null;
+      try {
+        const verRes = await fetch(
+          `https://raw.githubusercontent.com/${slug}/main/desktop-go/config.go`
+        );
+        if (verRes.ok) {
+          const src = await verRes.text();
+          const m = src.match(/AppVersion\s*=\s*"([^"]+)"/);
+          if (m && m[1]) {
+            remoteVersion = m[1].trim();
+          }
+        }
+      } catch {
+        // Optional version lookup failed; fall back gracefully
+      }
+      return evaluateMainBranchExeListing(
+        Array.isArray(entries) ? entries : [],
+        remoteVersion,
+        currentVersion,
+        preferredExeName
+      );
+    }
+
+    if (res.status === 404 && dirRes.status === 404) {
       return {
         status: 'no-release',
         currentVersion,
@@ -166,26 +267,21 @@ export async function checkGithubLatestRelease(
         exeSizeBytes: null,
         releaseUrl: null,
         publishedAt: null,
-        message: 'Aktuell ist noch keine neue Release-Version veröffentlicht.',
+        message: 'Aktuell ist noch keine neue Version veröffentlicht.',
       };
     }
 
-    if (!res.ok) {
-      return {
-        status: 'error',
-        currentVersion,
-        latestVersion: null,
-        exeDownloadUrl: null,
-        exeFileName: null,
-        exeSizeBytes: null,
-        releaseUrl: null,
-        publishedAt: null,
-        message: 'Update-Prüfung momentan nicht verfügbar. Bitte später erneut versuchen.',
-      };
-    }
-
-    const data = (await res.json()) as RawGithubRelease;
-    return evaluateGithubReleasePayload(data, currentVersion, preferredExeName);
+    return {
+      status: 'error',
+      currentVersion,
+      latestVersion: null,
+      exeDownloadUrl: null,
+      exeFileName: null,
+      exeSizeBytes: null,
+      releaseUrl: null,
+      publishedAt: null,
+      message: 'Update-Prüfung momentan nicht verfügbar. Bitte später erneut versuchen.',
+    };
   } catch {
     return {
       status: 'error',

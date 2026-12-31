@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AUTO_RANDOM_DELAY_MS,
   DEFAULT_CONFIG,
   PRESET_PROFILES,
   type AppConfig,
   type ParsedVitals,
+  type RoiRect,
   type WorkspaceTab,
 } from './engine/types';
 import { parseVitalsFromLines } from './engine/vitalsParser';
@@ -20,13 +22,34 @@ function loadSavedConfig(): AppConfig {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_CONFIG;
-    const parsed = JSON.parse(raw) as Partial<AppConfig>;
+    const parsed = JSON.parse(raw) as Partial<AppConfig> & { roi?: RoiRect };
+    const lifeRule = { ...DEFAULT_CONFIG.lifeRule, ...(parsed.lifeRule ?? {}) };
+    lifeRule.cooldownMaxMs = lifeRule.cooldownMinMs + AUTO_RANDOM_DELAY_MS;
+    lifeRule.reactionDelayMinMs = 0;
+    lifeRule.reactionDelayMaxMs = AUTO_RANDOM_DELAY_MS;
+
+    const manaRule = { ...DEFAULT_CONFIG.manaRule, ...(parsed.manaRule ?? {}) };
+    manaRule.cooldownMaxMs = manaRule.cooldownMinMs + AUTO_RANDOM_DELAY_MS;
+    manaRule.reactionDelayMinMs = 0;
+    manaRule.reactionDelayMaxMs = AUTO_RANDOM_DELAY_MS;
+
+    const lifeRoi = parsed.lifeRoi
+      ? { ...DEFAULT_CONFIG.lifeRoi, ...parsed.lifeRoi }
+      : parsed.roi
+      ? { ...DEFAULT_CONFIG.lifeRoi, ...parsed.roi }
+      : DEFAULT_CONFIG.lifeRoi;
+
+    const manaRoi = parsed.manaRoi
+      ? { ...DEFAULT_CONFIG.manaRoi, ...parsed.manaRoi }
+      : DEFAULT_CONFIG.manaRoi;
+
     return {
       ...DEFAULT_CONFIG,
       ...parsed,
-      lifeRule: { ...DEFAULT_CONFIG.lifeRule, ...(parsed.lifeRule ?? {}) },
-      manaRule: { ...DEFAULT_CONFIG.manaRule, ...(parsed.manaRule ?? {}) },
-      roi: { ...DEFAULT_CONFIG.roi, ...(parsed.roi ?? {}) },
+      lifeRule,
+      manaRule,
+      lifeRoi,
+      manaRoi,
       recognition: { ...DEFAULT_CONFIG.recognition, ...(parsed.recognition ?? {}) },
       updater: { ...DEFAULT_CONFIG.updater, ...(parsed.updater ?? {}) },
     };
@@ -216,7 +239,8 @@ export default function App() {
         ...DEFAULT_CONFIG,
         targetProcess: prev.targetProcess,
         targetWindowTitle: prev.targetWindowTitle,
-        roi: prev.roi,
+        lifeRoi: prev.lifeRoi,
+        manaRoi: prev.manaRoi,
         updater: prev.updater,
       }));
       return;

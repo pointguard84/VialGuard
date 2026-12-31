@@ -27,12 +27,14 @@ const (
 	idEditMpCd     = 108
 	idEditStopKey  = 109
 	idChkFocus     = 110
-	idBtnROI       = 201
-	idBtnUpdate    = 202
-	idBtnToggle    = 203
+	idBtnLifeROI   = 201
+	idBtnManaROI   = 202
+	idBtnUpdate    = 203
+	idBtnToggle    = 204
 
 	wmUpdateStatus = WM_APP + 1
 	wmSyncStopped  = WM_APP + 2
+	wmUpdateDone   = WM_APP + 3
 )
 
 type desktopApp struct {
@@ -45,19 +47,25 @@ type desktopApp struct {
 	fontTitle    uintptr
 	fontMono     uintptr
 
-	brushBg          uintptr
-	brushCard        uintptr
-	brushInput       uintptr
-	brushBtnSec      uintptr
-	brushBtnSecDown  uintptr
-	brushBtnBlue     uintptr
-	brushBtnBlueDown uintptr
-	brushBtnRed      uintptr
-	brushBtnRedDown  uintptr
+	brushBg           uintptr
+	brushCard         uintptr
+	brushInput        uintptr
+	brushBtnSec       uintptr
+	brushBtnSecDown   uintptr
+	brushBtnLife      uintptr
+	brushBtnLifeDown  uintptr
+	brushBtnMana      uintptr
+	brushBtnManaDown  uintptr
+	brushBtnBlue      uintptr
+	brushBtnBlueDown  uintptr
+	brushBtnRed       uintptr
+	brushBtnRedDown   uintptr
 
 	penCardBorder  uintptr
 	penInputBorder uintptr
 	penBtnBorder   uintptr
+	penLifeBorder  uintptr
+	penManaBorder  uintptr
 
 	cardRect   RECT
 	inputRects []RECT
@@ -67,7 +75,8 @@ type desktopApp struct {
 
 	lblTitle     uintptr
 	lblStatus    uintptr
-	lblRoi       uintptr
+	lblLifeRoi   uintptr
+	lblManaRoi   uintptr
 	editProc     uintptr
 	editTitle    uintptr
 	editHpThresh uintptr
@@ -78,15 +87,19 @@ type desktopApp struct {
 	editMpCd     uintptr
 	editStopKey  uintptr
 	chkFocus     uintptr
-	btnROI       uintptr
+	btnLifeROI   uintptr
+	btnManaROI   uintptr
 	btnUpdate    uintptr
 	btnToggle    uintptr
 
-	cfgMu      sync.RWMutex
-	cfg        AppConfig
-	running    atomic.Bool
-	statusMu   sync.Mutex
-	statusText string
+	cfgMu           sync.RWMutex
+	cfg             AppConfig
+	roiEpoch        atomic.Int64
+	running         atomic.Bool
+	updating        atomic.Bool
+	statusHoldUntil atomic.Int64
+	statusMu        sync.Mutex
+	statusText      string
 }
 
 var app *desktopApp
@@ -118,13 +131,17 @@ func main() {
 	app.fontRegular = createUIFont("Segoe UI", app.sc(15), 400)
 	app.fontSemiBold = createUIFont("Segoe UI", app.sc(15), 600)
 	app.fontTitle = createUIFont("Segoe UI", app.sc(22), 600)
-	app.fontMono = createUIFont("Consolas", app.sc(14), 400)
+	app.fontMono = createUIFont("Consolas", app.sc(13), 400)
 
 	app.brushBg, _, _ = procCreateSolidBrush.Call(rgb(11, 13, 17))
 	app.brushCard, _, _ = procCreateSolidBrush.Call(rgb(18, 21, 28))
 	app.brushInput, _, _ = procCreateSolidBrush.Call(rgb(11, 13, 17))
 	app.brushBtnSec, _, _ = procCreateSolidBrush.Call(rgb(26, 31, 42))
 	app.brushBtnSecDown, _, _ = procCreateSolidBrush.Call(rgb(36, 43, 58))
+	app.brushBtnLife, _, _ = procCreateSolidBrush.Call(rgb(42, 22, 27))
+	app.brushBtnLifeDown, _, _ = procCreateSolidBrush.Call(rgb(58, 28, 34))
+	app.brushBtnMana, _, _ = procCreateSolidBrush.Call(rgb(21, 33, 56))
+	app.brushBtnManaDown, _, _ = procCreateSolidBrush.Call(rgb(29, 46, 78))
 	app.brushBtnBlue, _, _ = procCreateSolidBrush.Call(rgb(37, 99, 235))
 	app.brushBtnBlueDown, _, _ = procCreateSolidBrush.Call(rgb(29, 78, 216))
 	app.brushBtnRed, _, _ = procCreateSolidBrush.Call(rgb(220, 38, 38))
@@ -133,6 +150,8 @@ func main() {
 	app.penCardBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(36, 43, 56))
 	app.penInputBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(48, 58, 76))
 	app.penBtnBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(52, 63, 82))
+	app.penLifeBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(185, 58, 68))
+	app.penManaBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(59, 130, 246))
 
 	defer procDeleteObject.Call(app.fontRegular)
 	defer procDeleteObject.Call(app.fontSemiBold)
@@ -143,6 +162,10 @@ func main() {
 	defer procDeleteObject.Call(app.brushInput)
 	defer procDeleteObject.Call(app.brushBtnSec)
 	defer procDeleteObject.Call(app.brushBtnSecDown)
+	defer procDeleteObject.Call(app.brushBtnLife)
+	defer procDeleteObject.Call(app.brushBtnLifeDown)
+	defer procDeleteObject.Call(app.brushBtnMana)
+	defer procDeleteObject.Call(app.brushBtnManaDown)
 	defer procDeleteObject.Call(app.brushBtnBlue)
 	defer procDeleteObject.Call(app.brushBtnBlueDown)
 	defer procDeleteObject.Call(app.brushBtnRed)
@@ -150,6 +173,10 @@ func main() {
 	defer procDeleteObject.Call(app.penCardBorder)
 	defer procDeleteObject.Call(app.penInputBorder)
 	defer procDeleteObject.Call(app.penBtnBorder)
+	defer procDeleteObject.Call(app.penLifeBorder)
+	defer procDeleteObject.Call(app.penManaBorder)
+
+	bigIcon, smallIcon := LoadEmbeddedAppIcons(hInst)
 
 	className := utf16Ptr("VialGuardMainWindow")
 	arrowCursor, _, _ := procLoadCursorW.Call(0, IDC_ARROW)
@@ -157,6 +184,8 @@ func main() {
 		CbSize:        uint32(unsafe.Sizeof(WNDCLASSEXW{})),
 		LpfnWndProc:   syscall.NewCallback(mainWndProc),
 		HInstance:     hInst,
+		HIcon:         bigIcon,
+		HIconSm:       smallIcon,
 		HCursor:       arrowCursor,
 		HbrBackground: app.brushBg,
 		LpszClassName: className,
@@ -164,7 +193,7 @@ func main() {
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
 	winW := app.sc(620)
-	winH := app.sc(615)
+	winH := app.sc(682)
 	scrW, _, _ := procGetSystemMetrics.Call(SM_CXSCREEN)
 	scrH, _, _ := procGetSystemMetrics.Call(SM_CYSCREEN)
 	posX := maxInt(40, (int(scrW)-int(winW))/2)
@@ -183,6 +212,13 @@ func main() {
 		return
 	}
 	app.hwnd = hwnd
+
+	if bigIcon != 0 {
+		procSendMessageW.Call(hwnd, WM_SETICON, ICON_BIG, bigIcon)
+	}
+	if smallIcon != 0 {
+		procSendMessageW.Call(hwnd, WM_SETICON, ICON_SMALL, smallIcon)
+	}
 
 	// Enable native dark title bar on Windows 10 & Windows 11
 	var darkMode int32 = 1
@@ -264,6 +300,14 @@ func (a *desktopApp) createOwnerDrawButton(parent uintptr, text string, x, y, w,
 	return ctrl
 }
 
+func formatLifeRoiText(r RoiRect) string {
+	return fmt.Sprintf("Life-Fenster:   X=%d   Y=%d   B=%d   H=%d", r.X, r.Y, r.Width, r.Height)
+}
+
+func formatManaRoiText(r RoiRect) string {
+	return fmt.Sprintf("Mana-Fenster:   X=%d   Y=%d   B=%d   H=%d", r.X, r.Y, r.Width, r.Height)
+}
+
 func (a *desktopApp) buildControls(hwnd uintptr) {
 	cfg := a.getConfig()
 
@@ -278,16 +322,16 @@ func (a *desktopApp) buildControls(hwnd uintptr) {
 	// Elevated dark card area
 	a.cardRect = RECT{
 		Left:   a.sc(24),
-		Top:    a.sc(60),
+		Top:    a.sc(58),
 		Right:  a.sc(580),
-		Bottom: a.sc(504),
+		Bottom: a.sc(524),
 	}
 
-	y := 76
+	y := 74
 	rowStep := 38
 	addRow := func(label, val string, id uintptr) uintptr {
-		a.createStatic(hwnd, label, a.sc(42), a.sc(y+5), a.sc(268), a.sc(22), a.fontRegular, 0)
-		ed := a.createEdit(hwnd, val, a.sc(318), a.sc(y), a.sc(244), a.sc(30), id)
+		a.createStatic(hwnd, label, a.sc(42), a.sc(y+5), a.sc(274), a.sc(22), a.fontRegular, 0)
+		ed := a.createEdit(hwnd, val, a.sc(324), a.sc(y), a.sc(238), a.sc(30), id)
 		y += rowStep
 		return ed
 	}
@@ -296,10 +340,10 @@ func (a *desktopApp) buildControls(hwnd uintptr) {
 	a.editTitle = addRow("Fenstertitel (optional)", cfg.TargetWindowTitle, idEditTitle)
 	a.editHpThresh = addRow(fmt.Sprintf("Heiltrank Schwellwert (%s)", thresholdUnit(cfg.LifeRule.ThresholdMode)), strconv.FormatFloat(cfg.LifeRule.ThresholdValue, 'f', -1, 64), idEditHpThresh)
 	a.editHpKey = addRow("Heiltrank Taste", cfg.LifeRule.Key, idEditHpKey)
-	a.editHpCd = addRow("Heiltrank Cooldown (Min-Max ms)", fmt.Sprintf("%d-%d", cfg.LifeRule.CooldownMinMs, cfg.LifeRule.CooldownMaxMs), idEditHpCd)
+	a.editHpCd = addRow("Heiltrank Min-Delay (+0–100 ms)", strconv.Itoa(cfg.LifeRule.CooldownMinMs), idEditHpCd)
 	a.editMpThresh = addRow(fmt.Sprintf("Manatrank Schwellwert (%s)", thresholdUnit(cfg.ManaRule.ThresholdMode)), strconv.FormatFloat(cfg.ManaRule.ThresholdValue, 'f', -1, 64), idEditMpThresh)
 	a.editMpKey = addRow("Manatrank Taste", cfg.ManaRule.Key, idEditMpKey)
-	a.editMpCd = addRow("Manatrank Cooldown (Min-Max ms)", fmt.Sprintf("%d-%d", cfg.ManaRule.CooldownMinMs, cfg.ManaRule.CooldownMaxMs), idEditMpCd)
+	a.editMpCd = addRow("Manatrank Min-Delay (+0–100 ms)", strconv.Itoa(cfg.ManaRule.CooldownMinMs), idEditMpCd)
 	a.editStopKey = addRow("Not-Aus Taste (Global)", cfg.EmergencyStopKey, idEditStopKey)
 
 	a.chkFocus, _, _ = procCreateWindowExW.Call(
@@ -307,28 +351,31 @@ func (a *desktopApp) buildControls(hwnd uintptr) {
 		uintptr(unsafe.Pointer(utf16Ptr("BUTTON"))),
 		uintptr(unsafe.Pointer(utf16Ptr("Sofort automatisch pausieren bei Fokusverlust"))),
 		WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
-		uintptr(a.sc(42)), uintptr(a.sc(y+8)), uintptr(a.sc(510)), uintptr(a.sc(24)),
+		uintptr(a.sc(42)), uintptr(a.sc(y+6)), uintptr(a.sc(510)), uintptr(a.sc(24)),
 		hwnd, idChkFocus, a.hInstance, 0,
 	)
 	procSendMessageW.Call(a.chkFocus, WM_SETFONT, a.fontRegular, 1)
 	if cfg.PauseOnFocusLoss {
 		procSendMessageW.Call(a.chkFocus, BM_SETCHECK, BST_CHECKED, 0)
 	}
-	y += 42
+	y += 38
 
-	a.lblRoi = a.createStatic(
-		hwnd,
-		fmt.Sprintf("Lesefenster (ROI):  X=%d   Y=%d   B=%d   H=%d", cfg.ROI.X, cfg.ROI.Y, cfg.ROI.Width, cfg.ROI.Height),
-		a.sc(42), a.sc(y), a.sc(516), a.sc(22), a.fontMono, 0,
-	)
-	a.mutedControls[a.lblRoi] = true
+	a.lblLifeRoi = a.createStatic(hwnd, formatLifeRoiText(cfg.LifeROI), a.sc(42), a.sc(y), a.sc(516), a.sc(20), a.fontMono, 0)
+	a.mutedControls[a.lblLifeRoi] = true
+	y += 24
 
-	// Bottom action bar (3 crisp owner-drawn flat buttons)
-	btnY := a.sc(518)
-	btnH := a.sc(38)
-	a.btnROI = a.createOwnerDrawButton(hwnd, "Lesefenster definieren", a.sc(24), btnY, a.sc(178), btnH, idBtnROI)
-	a.btnUpdate = a.createOwnerDrawButton(hwnd, "Nach Updates suchen", a.sc(213), btnY, a.sc(178), btnH, idBtnUpdate)
-	a.btnToggle = a.createOwnerDrawButton(hwnd, "Starten", a.sc(402), btnY, a.sc(178), btnH, idBtnToggle)
+	a.lblManaRoi = a.createStatic(hwnd, formatManaRoiText(cfg.ManaROI), a.sc(42), a.sc(y), a.sc(516), a.sc(20), a.fontMono, 0)
+	a.mutedControls[a.lblManaRoi] = true
+
+	// Bottom 2x2 action grid
+	row1Y := a.sc(538)
+	row2Y := a.sc(584)
+	btnW := a.sc(272)
+	btnH := a.sc(36)
+	a.btnLifeROI = a.createOwnerDrawButton(hwnd, "Life-Fenster wählen", a.sc(24), row1Y, btnW, btnH, idBtnLifeROI)
+	a.btnManaROI = a.createOwnerDrawButton(hwnd, "Mana-Fenster wählen", a.sc(308), row1Y, btnW, btnH, idBtnManaROI)
+	a.btnUpdate = a.createOwnerDrawButton(hwnd, "Nach Updates suchen", a.sc(24), row2Y, btnW, a.sc(38), idBtnUpdate)
+	a.btnToggle = a.createOwnerDrawButton(hwnd, "Starten", a.sc(308), row2Y, btnW, a.sc(38), idBtnToggle)
 }
 
 func thresholdUnit(mode string) string {
@@ -353,6 +400,30 @@ func (a *desktopApp) setStatus(msg string) {
 	}
 }
 
+func (a *desktopApp) setMonitorStatus(msg string) {
+	if a.updating.Load() || time.Now().UnixNano() < a.statusHoldUntil.Load() {
+		return
+	}
+	a.setStatus(msg)
+}
+
+func (a *desktopApp) setUpdateStatus(msg string) {
+	a.statusHoldUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+	a.setStatus(msg)
+}
+
+func parseMinDelayMs(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(s, "-–— "); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 func (a *desktopApp) syncFormToConfig() AppConfig {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
@@ -365,7 +436,10 @@ func (a *desktopApp) syncFormToConfig() AppConfig {
 	if k := strings.TrimSpace(getWindowText(a.editHpKey)); k != "" {
 		a.cfg.LifeRule.Key = k
 	}
-	parseRange(getWindowText(a.editHpCd), &a.cfg.LifeRule.CooldownMinMs, &a.cfg.LifeRule.CooldownMaxMs)
+	if minMs, ok := parseMinDelayMs(getWindowText(a.editHpCd)); ok {
+		a.cfg.LifeRule.CooldownMinMs = minMs
+		a.cfg.LifeRule.CooldownMaxMs = minMs + AutoRandomDelayMs
+	}
 
 	if v, err := strconv.ParseFloat(strings.TrimSpace(getWindowText(a.editMpThresh)), 64); err == nil {
 		a.cfg.ManaRule.ThresholdValue = v
@@ -373,7 +447,10 @@ func (a *desktopApp) syncFormToConfig() AppConfig {
 	if k := strings.TrimSpace(getWindowText(a.editMpKey)); k != "" {
 		a.cfg.ManaRule.Key = k
 	}
-	parseRange(getWindowText(a.editMpCd), &a.cfg.ManaRule.CooldownMinMs, &a.cfg.ManaRule.CooldownMaxMs)
+	if minMs, ok := parseMinDelayMs(getWindowText(a.editMpCd)); ok {
+		a.cfg.ManaRule.CooldownMinMs = minMs
+		a.cfg.ManaRule.CooldownMaxMs = minMs + AutoRandomDelayMs
+	}
 
 	if sk := strings.TrimSpace(getWindowText(a.editStopKey)); sk != "" {
 		a.cfg.EmergencyStopKey = sk
@@ -383,19 +460,6 @@ func (a *desktopApp) syncFormToConfig() AppConfig {
 
 	_ = SaveConfig(a.cfg)
 	return a.cfg
-}
-
-func parseRange(raw string, minOut, maxOut *int) {
-	parts := strings.Split(raw, "-")
-	if len(parts) != 2 {
-		return
-	}
-	a, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
-	b, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if err1 == nil && err2 == nil && a >= 0 && b >= 0 {
-		*minOut = minInt(a, b)
-		*maxOut = maxInt(a, b)
-	}
 }
 
 func (a *desktopApp) toggleMonitor() {
@@ -410,13 +474,17 @@ func (a *desktopApp) toggleMonitor() {
 	a.running.Store(true)
 	setWindowText(a.btnToggle, "Stoppen")
 	procInvalidateRect.Call(a.btnToggle, 0, 1)
-	a.setStatus("Ueberwachung gestartet...")
+	a.setStatus("Überwachung gestartet...")
 	go a.monitorLoop()
 }
 
 func (a *desktopApp) monitorLoop() {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	var prevFrame []byte
+	var prevLifeFrame []byte
+	var prevManaFrame []byte
+	var lastLife *VitalReading
+	var lastMana *VitalReading
+	var lastEpoch int64 = -1
 	var lifeCdUntil time.Time
 	var manaCdUntil time.Time
 
@@ -427,57 +495,77 @@ func (a *desktopApp) monitorLoop() {
 			pollMs = 25
 		}
 
+		// Reset cached frames whenever user re-selects a ROI window
+		if ep := a.roiEpoch.Load(); ep != lastEpoch {
+			lastEpoch = ep
+			prevLifeFrame = nil
+			prevManaFrame = nil
+			lastLife = nil
+			lastMana = nil
+		}
+
 		// Global emergency stop key check
 		if cfg.EmergencyStopKey != "" && IsVirtualKeyPressed(cfg.EmergencyStopKey) {
 			a.running.Store(false)
-			a.setStatus("Not-Aus ausgeloest")
+			a.setStatus("Not-Aus ausgelöst")
 			procPostMessageW.Call(a.hwnd, wmSyncStopped, 0, 0)
 			return
 		}
 
 		// Instant auto-pause when chosen app is not in foreground
 		if !IsTargetAppFocused(cfg) {
-			a.setStatus("Pausiert — nicht im Vordergrund")
+			a.setMonitorStatus("Pausiert — nicht im Vordergrund")
 			time.Sleep(75 * time.Millisecond)
 			continue
 		}
 
-		frame := GrabROIBGRA(cfg.ROI)
-		if frame == nil {
-			time.Sleep(time.Duration(pollMs) * time.Millisecond)
-			continue
+		changed := false
+
+		// 1. Dedicated Life ROI with pixel-diff skip gate
+		if lifeFrame := GrabROIBGRA(cfg.LifeROI); lifeFrame != nil {
+			diff := ComputeRegionDiffScore(prevLifeFrame, lifeFrame)
+			if prevLifeFrame == nil || diff >= cfg.Recognition.DiffThreshold {
+				prevLifeFrame = lifeFrame
+				lastLife = RecognizeSingleVitalFromBGRA(lifeFrame, cfg.LifeROI.Width, cfg.LifeROI.Height, cfg.Recognition, "life")
+				changed = true
+			}
 		}
 
-		// Pixel-diff skip gate -> near-0% CPU when unchanged, instant reaction on change
-		diff := ComputeRegionDiffScore(prevFrame, frame)
-		if prevFrame != nil && diff < cfg.Recognition.DiffThreshold {
-			time.Sleep(time.Duration(pollMs) * time.Millisecond)
-			continue
+		// 2. Dedicated Mana ROI with pixel-diff skip gate
+		if manaFrame := GrabROIBGRA(cfg.ManaROI); manaFrame != nil {
+			diff := ComputeRegionDiffScore(prevManaFrame, manaFrame)
+			if prevManaFrame == nil || diff >= cfg.Recognition.DiffThreshold {
+				prevManaFrame = manaFrame
+				lastMana = RecognizeSingleVitalFromBGRA(manaFrame, cfg.ManaROI.Width, cfg.ManaROI.Height, cfg.Recognition, "mana")
+				changed = true
+			}
 		}
-		prevFrame = frame
 
-		vitals := RecognizeVitalsFromBGRA(frame, cfg.ROI.Width, cfg.ROI.Height, cfg.Recognition)
 		now := time.Now()
 
-		if EvaluateThreshold(vitals.Life, cfg.LifeRule) && now.After(lifeCdUntil) {
-			cdMs := SampleTruncatedGaussian(float64(cfg.LifeRule.CooldownMinMs), float64(cfg.LifeRule.CooldownMaxMs), rng)
+		// Trigger Life potion using user Min-Delay + automatic 0..100ms randomization
+		if EvaluateThreshold(lastLife, cfg.LifeRule) && now.After(lifeCdUntil) {
+			cdMs := SampleMinPlusRandom100Ms(cfg.LifeRule.CooldownMinMs, rng)
 			lifeCdUntil = now.Add(time.Duration(cdMs) * time.Millisecond)
-			delayMs := SampleTruncatedGaussian(float64(cfg.LifeRule.ReactionDelayMinMs), float64(cfg.LifeRule.ReactionDelayMaxMs), rng)
+			delayMs := SampleTruncatedGaussian(0, float64(AutoRandomDelayMs), rng)
 			holdMs := SampleTruncatedGaussian(float64(cfg.LifeRule.KeyHoldMinMs), float64(cfg.LifeRule.KeyHoldMaxMs), rng)
 			go a.triggerHumanKey(cfg.LifeRule.Key, delayMs, holdMs)
 		}
 
-		if EvaluateThreshold(vitals.Mana, cfg.ManaRule) && now.After(manaCdUntil) {
-			cdMs := SampleTruncatedGaussian(float64(cfg.ManaRule.CooldownMinMs), float64(cfg.ManaRule.CooldownMaxMs), rng)
+		// Trigger Mana potion using user Min-Delay + automatic 0..100ms randomization
+		if EvaluateThreshold(lastMana, cfg.ManaRule) && now.After(manaCdUntil) {
+			cdMs := SampleMinPlusRandom100Ms(cfg.ManaRule.CooldownMinMs, rng)
 			manaCdUntil = now.Add(time.Duration(cdMs) * time.Millisecond)
-			delayMs := SampleTruncatedGaussian(float64(cfg.ManaRule.ReactionDelayMinMs), float64(cfg.ManaRule.ReactionDelayMaxMs), rng)
+			delayMs := SampleTruncatedGaussian(0, float64(AutoRandomDelayMs), rng)
 			holdMs := SampleTruncatedGaussian(float64(cfg.ManaRule.KeyHoldMinMs), float64(cfg.ManaRule.KeyHoldMaxMs), rng)
 			go a.triggerHumanKey(cfg.ManaRule.Key, delayMs, holdMs)
 		}
 
-		hpStr := formatVital(vitals.Life)
-		mpStr := formatVital(vitals.Mana)
-		a.setStatus(fmt.Sprintf("Aktiv — Life %s | Mana %s", hpStr, mpStr))
+		if changed {
+			hpStr := formatVital(lastLife)
+			mpStr := formatVital(lastMana)
+			a.setMonitorStatus(fmt.Sprintf("Aktiv — Life %s | Mana %s", hpStr, mpStr))
+		}
 
 		time.Sleep(time.Duration(pollMs) * time.Millisecond)
 	}
@@ -532,6 +620,22 @@ func (a *desktopApp) drawOwnerButton(dis *DRAWITEMSTRUCT) {
 		}
 		borderPen = a.penCardBorder
 		textColor = rgb(255, 255, 255)
+	case idBtnLifeROI:
+		if pressed {
+			fillBrush = a.brushBtnLifeDown
+		} else {
+			fillBrush = a.brushBtnLife
+		}
+		borderPen = a.penLifeBorder
+		textColor = rgb(254, 226, 226)
+	case idBtnManaROI:
+		if pressed {
+			fillBrush = a.brushBtnManaDown
+		} else {
+			fillBrush = a.brushBtnMana
+		}
+		borderPen = a.penManaBorder
+		textColor = rgb(219, 234, 254)
 	default:
 		if pressed {
 			fillBrush = a.brushBtnSecDown
@@ -576,7 +680,6 @@ func mainWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	switch msg {
 	case WM_ERASEBKGND:
-		// Handled cleanly in WM_PAINT to eliminate flicker
 		return 1
 	case WM_PAINT:
 		var ps PAINTSTRUCT
@@ -649,22 +752,50 @@ func mainWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		setWindowText(app.btnToggle, "Starten")
 		procInvalidateRect.Call(app.btnToggle, 0, 1)
 		return 0
+	case wmUpdateDone:
+		setWindowText(app.btnUpdate, "Nach Updates suchen")
+		procInvalidateRect.Call(app.btnUpdate, 0, 1)
+		return 0
 	case WM_COMMAND:
 		id := wParam & 0xFFFF
 		switch id {
-		case idBtnROI:
-			rect, ok := RunROISelectorOverlay(app.hInstance)
+		case idBtnLifeROI:
+			rect, ok := RunROISelectorOverlay(app.hInstance, 239, 68, 68, "VialGuard — Life-Fenster markieren")
 			if ok {
 				app.cfgMu.Lock()
-				app.cfg.ROI = rect
+				app.cfg.LifeROI = rect
 				_ = SaveConfig(app.cfg)
 				app.cfgMu.Unlock()
-				setWindowText(app.lblRoi, fmt.Sprintf("Lesefenster (ROI):  X=%d   Y=%d   B=%d   H=%d", rect.X, rect.Y, rect.Width, rect.Height))
-				app.setStatus("Lesefenster aktualisiert")
+				app.roiEpoch.Add(1)
+				setWindowText(app.lblLifeRoi, formatLifeRoiText(rect))
+				app.setUpdateStatus("Life-Fenster aktualisiert")
+			}
+		case idBtnManaROI:
+			rect, ok := RunROISelectorOverlay(app.hInstance, 59, 130, 246, "VialGuard — Mana-Fenster markieren")
+			if ok {
+				app.cfgMu.Lock()
+				app.cfg.ManaROI = rect
+				_ = SaveConfig(app.cfg)
+				app.cfgMu.Unlock()
+				app.roiEpoch.Add(1)
+				setWindowText(app.lblManaRoi, formatManaRoiText(rect))
+				app.setUpdateStatus("Mana-Fenster aktualisiert")
 			}
 		case idBtnUpdate:
-			cfg := app.syncFormToConfig()
-			go CheckAndApplyUpdate(&cfg, app.setStatus)
+			if app.updating.CompareAndSwap(false, true) {
+				setWindowText(app.btnUpdate, "Prüfe Updates...")
+				procInvalidateRect.Call(app.btnUpdate, 0, 1)
+				cfg := app.syncFormToConfig()
+				go func(c AppConfig) {
+					defer func() {
+						app.updating.Store(false)
+						procPostMessageW.Call(app.hwnd, wmUpdateDone, 0, 0)
+					}()
+					CheckAndApplyUpdate(&c, app.setUpdateStatus, func() {
+						app.running.Store(false)
+					})
+				}(cfg)
+			}
 		case idBtnToggle:
 			app.toggleMonitor()
 		}

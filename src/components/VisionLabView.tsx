@@ -15,13 +15,16 @@ import type {
   ParsedVitals,
   PreprocessMode,
   RoiRect,
+  RoiTarget,
   SceneBackground,
 } from '../engine/types';
 import { computeRegionDiffScore, preprocessForOcr } from '../engine/imagePipeline';
 
 export interface HudLineItem {
   id: string;
+  side: RoiTarget;
   text: string;
+  x: number;
   y: number;
   height: number;
 }
@@ -99,23 +102,48 @@ function buildDynamicHudLines(
   const hpPct = Math.round((hpInt / maxLife) * 100);
   const mpPct = Math.round((mpInt / maxMana) * 100);
 
-  const layouts: string[][] = [
-    [`Life: ${hpInt} / ${maxLife}`, `Mana: ${mpInt} / ${maxMana}`, 'Ausdauer: 94%'],
-    ['FPS: 144  Ping: 19ms', `Mana: ${mpInt} / ${maxMana}`, `Leben: ${hpInt} / ${maxLife}`],
-    ['Level 54  Schild aktiv', `HP ${hpInt}/${maxLife}`, 'Buff: Hast (8s)', `MP ${mpInt}/${maxMana}`],
-    [`MP: ${mpPct}%`, 'Zone: Frostgipfel', `HP: ${hpPct}%`],
+  const leftLayouts: string[][] = [
+    [`Life  ${hpInt}/${maxLife}`, 'Shield  311/311', 'Ward  147/147'],
+    ['Shield  311/311', `Life  ${hpInt}/${maxLife}`, 'Ward  147/147'],
+    ['Ward  147/147', `HP  ${hpInt}/${maxLife}`, 'Shield  311/311'],
+    [`Leben: ${hpPct}%`, 'Schild: 100%'],
   ];
 
-  const chosen = layouts[variant % layouts.length];
-  const baseY = variant % 2 === 0 ? 44 : 52;
+  const rightLayouts: string[][] = [
+    [`Mana  ${mpInt}/${maxMana}`, 'Spirit  10/100'],
+    ['Spirit  10/100', `Mana  ${mpInt}/${maxMana}`],
+    [`MP  ${mpInt}/${maxMana}`, 'Spirit  10/100'],
+    ['Spirit: 10/100', `Mana: ${mpPct}%`],
+  ];
+
+  const chosenLeft = leftLayouts[variant % leftLayouts.length];
+  const chosenRight = rightLayouts[variant % rightLayouts.length];
+  const baseY = variant % 2 === 0 ? 44 : 50;
   const rowGap = 24;
 
-  return chosen.map((text, idx) => ({
-    id: `row-${idx}`,
-    text,
-    y: baseY + idx * rowGap,
-    height: 18,
-  }));
+  const items: HudLineItem[] = [];
+  chosenLeft.forEach((text, idx) => {
+    items.push({
+      id: `left-${idx}`,
+      side: 'life',
+      text,
+      x: 34,
+      y: baseY + idx * rowGap,
+      height: 18,
+    });
+  });
+  chosenRight.forEach((text, idx) => {
+    items.push({
+      id: `right-${idx}`,
+      side: 'mana',
+      text,
+      x: 406,
+      y: baseY + idx * rowGap,
+      height: 18,
+    });
+  });
+
+  return items;
 }
 
 function drawSimulatedScene(
@@ -135,7 +163,6 @@ function drawSimulatedScene(
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
-    // Subtle stone bricks & torch flicker
     ctx.strokeStyle = 'rgba(255,255,255,0.035)';
     ctx.lineWidth = 1;
     for (let y = 0; y < CANVAS_H; y += 36) {
@@ -145,7 +172,7 @@ function drawSimulatedScene(
       ctx.stroke();
     }
     const flicker = 0.08 + Math.sin(tick * 0.25) * 0.025;
-    const torch = ctx.createRadialGradient(480, 120, 10, 480, 120, 240);
+    const torch = ctx.createRadialGradient(320, 140, 10, 320, 140, 240);
     torch.addColorStop(0, `rgba(245, 158, 11, ${flicker * 2.2})`);
     torch.addColorStop(1, 'rgba(245, 158, 11, 0)');
     ctx.fillStyle = torch;
@@ -158,7 +185,6 @@ function drawSimulatedScene(
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
-    // Drifting snow highlights
     ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
     for (let i = 0; i < 28; i++) {
       const sx = ((i * 53 + tick * 2.2) % (CANVAS_W + 20)) - 10;
@@ -173,7 +199,6 @@ function drawSimulatedScene(
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
-    // Glowing magma veins & spell sparks behind text
     for (let i = 0; i < 6; i++) {
       const cx = 80 + i * 105 + Math.sin(tick * 0.12 + i) * 18;
       const cy = 60 + (i % 3) * 90 + Math.cos(tick * 0.15 + i) * 12;
@@ -191,7 +216,6 @@ function drawSimulatedScene(
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
 
-    // Dappled sun patches passing behind HUD
     for (let i = 0; i < 10; i++) {
       const x = ((i * 89 + tick * 0.8) % (CANVAS_W + 60)) - 30;
       const y = (i * 47) % CANVAS_H;
@@ -201,25 +225,13 @@ function drawSimulatedScene(
       ctx.fill();
     }
   } else {
-    // noisy-ui: alternating high-contrast stripes and minimap clutter
     ctx.fillStyle = '#181C24';
     ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
     for (let x = 0; x < CANVAS_W; x += 24) {
       ctx.fillStyle = (x / 24) % 2 === 0 ? 'rgba(255,255,255,0.06)' : 'rgba(59,130,246,0.06)';
       ctx.fillRect(x, 0, 12, CANVAS_H);
     }
-    ctx.strokeStyle = 'rgba(255,255,255,0.09)';
-    ctx.strokeRect(20, 20, 250, 120);
   }
-
-  // 2. Subtle mock world elements on right side so viewport looks like a real game frame
-  ctx.fillStyle = bg === 'bright-snow' ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.05)';
-  ctx.fillRect(CANVAS_W - 134, 18, 116, 86);
-  ctx.strokeStyle = bg === 'bright-snow' ? 'rgba(15, 23, 42, 0.25)' : 'rgba(255, 255, 255, 0.12)';
-  ctx.strokeRect(CANVAS_W - 134, 18, 116, 86);
-  ctx.font = '11px "JetBrains Mono", monospace';
-  ctx.fillStyle = bg === 'bright-snow' ? '#1E293B' : '#94A0B4';
-  ctx.fillText('Minimap', CANVAS_W - 122, 36);
 
   // Action bar mockup at bottom center
   const barX = (CANVAS_W - 220) / 2;
@@ -235,23 +247,85 @@ function drawSimulatedScene(
     ctx.fillText(String(slot + 1), barX + 10 + slot * 35, barY + 15);
   }
 
-  // 3. Render HUD text lines (varying order/format) on top of the active background
+  // Render Left (Life) & Right (Mana) HUD text blocks with crisp dark outline
   ctx.font = '600 15px "JetBrains Mono", monospace';
   ctx.textBaseline = 'top';
 
   for (const item of hudLines) {
     if (bg === 'bright-snow') {
-      // Dark high-contrast HUD font on bright snow background
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.strokeText(item.text, item.x, item.y);
       ctx.fillStyle = '#0F172A';
-      ctx.fillText(item.text, 34, item.y);
+      ctx.fillText(item.text, item.x, item.y);
     } else {
-      // Crisp white HUD text with subtle dark shadow on dark/lava/forest backgrounds
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.75)';
-      ctx.fillText(item.text, 35, item.y + 1);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';
+      ctx.strokeText(item.text, item.x, item.y);
       ctx.fillStyle = '#F8FAFC';
-      ctx.fillText(item.text, 34, item.y);
+      ctx.fillText(item.text, item.x, item.y);
     }
   }
+}
+
+function clampRoi(roi: RoiRect): { rx: number; ry: number; rw: number; rh: number } {
+  const rx = Math.max(0, Math.min(CANVAS_W - 16, Math.round(roi.x)));
+  const ry = Math.max(0, Math.min(CANVAS_H - 16, Math.round(roi.y)));
+  const rw = Math.max(16, Math.min(CANVAS_W - rx, Math.round(roi.width)));
+  const rh = Math.max(16, Math.min(CANVAS_H - ry, Math.round(roi.height)));
+  return { rx, ry, rw, rh };
+}
+
+function drawRoiOverlay(
+  ctx: CanvasRenderingContext2D,
+  roi: RoiRect,
+  color: string,
+  fill: string,
+  label: string,
+  isSelected: boolean
+) {
+  const { rx, ry, rw, rh } = clampRoi(roi);
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = isSelected ? 2.2 : 1.5;
+  if (!isSelected) {
+    ctx.setLineDash([4, 3]);
+  }
+  ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = fill;
+  ctx.fillRect(rx, ry, rw, rh);
+
+  // Corner ticks on selected ROI
+  if (isSelected) {
+    const c = 8;
+    ctx.strokeStyle = '#F8FAFC';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(rx, ry + c);
+    ctx.lineTo(rx, ry);
+    ctx.lineTo(rx + c, ry);
+    ctx.moveTo(rx + rw - c, ry);
+    ctx.lineTo(rx + rw, ry);
+    ctx.lineTo(rx + rw, ry + c);
+    ctx.moveTo(rx, ry + rh - c);
+    ctx.lineTo(rx, ry + rh);
+    ctx.lineTo(rx + c, ry + rh);
+    ctx.moveTo(rx + rw - c, ry + rh);
+    ctx.lineTo(rx + rw, ry + rh);
+    ctx.lineTo(rx + rw, ry + rh - c);
+    ctx.stroke();
+  }
+
+  const labelY = ry > 22 ? ry - 18 : ry + rh + 4;
+  ctx.fillStyle = 'rgba(11, 13, 17, 0.88)';
+  ctx.fillRect(rx, labelY, 162, 16);
+  ctx.fillStyle = color;
+  ctx.font = '11px "JetBrains Mono", monospace';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`${label} ${rx},${ry} · ${rw}×${rh}`, rx + 5, labelY + 2);
+  ctx.restore();
 }
 
 export const VisionLabView: React.FC<VisionLabViewProps> = ({
@@ -279,6 +353,7 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
 }) => {
   const [sourceMode, setSourceMode] = useState<'simulator' | 'screen'>('simulator');
   const [sceneBg, setSceneBg] = useState<SceneBackground>('dark-dungeon');
+  const [activeRoiTarget, setActiveRoiTarget] = useState<RoiTarget>('life');
   const [screenError, setScreenError] = useState<string | null>(null);
   const [isDraggingRoi, setIsDraggingRoi] = useState(false);
 
@@ -286,11 +361,11 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
   const ocrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const prevRoiPixelsRef = useRef<Uint8ClampedArray | null>(null);
+  const prevLifePixelsRef = useRef<Uint8ClampedArray | null>(null);
+  const prevManaPixelsRef = useRef<Uint8ClampedArray | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const tickRef = useRef(0);
 
-  // Store latest dynamic values in refs so the canvas render loop never tears down
   const stateRef = useRef({
     config,
     simLife,
@@ -300,6 +375,7 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
     lineOrderVariant,
     sceneBg,
     sourceMode,
+    activeRoiTarget,
     onFrameInspected,
   });
   stateRef.current = {
@@ -311,6 +387,7 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
     lineOrderVariant,
     sceneBg,
     sourceMode,
+    activeRoiTarget,
     onFrameInspected,
   };
 
@@ -327,7 +404,9 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
   const startScreenCapture = async () => {
     setScreenError(null);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-      setScreenError('Bildschirmfreigabe wird in diesem Browser nicht unterstützt. Nutze den Simulator oder die Desktop-App.');
+      setScreenError(
+        'Bildschirmfreigabe wird in diesem Browser nicht unterstützt. Nutze den Simulator oder die Desktop-App.'
+      );
       setSourceMode('simulator');
       return;
     }
@@ -355,7 +434,7 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
     return () => stopScreenCapture();
   }, [stopScreenCapture]);
 
-  // Lightweight 15 FPS capture & real pixel preprocessing loop
+  // Lightweight 15 FPS dual-ROI capture & real pixel preprocessing loop
   useEffect(() => {
     const timer = window.setInterval(() => {
       const canvas = mainCanvasRef.current;
@@ -381,87 +460,71 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
         drawSimulatedScene(ctx, cur.sceneBg, tickRef.current, hudLines);
       }
 
-      // Extract ROI pixel patch before drawing overlay markers
-      const roi = cur.config.roi;
-      const rx = Math.max(0, Math.min(CANVAS_W - 16, Math.round(roi.x)));
-      const ry = Math.max(0, Math.min(CANVAS_H - 16, Math.round(roi.y)));
-      const rw = Math.max(16, Math.min(CANVAS_W - rx, Math.round(roi.width)));
-      const rh = Math.max(16, Math.min(CANVAS_H - ry, Math.round(roi.height)));
+      // Extract BOTH Life ROI and Mana ROI patches before drawing overlays
+      const lifeBox = clampRoi(cur.config.lifeRoi);
+      const manaBox = clampRoi(cur.config.manaRoi);
 
-      const roiImage = ctx.getImageData(rx, ry, rw, rh);
-      const diffScore = computeRegionDiffScore(prevRoiPixelsRef.current, roiImage.data);
-      prevRoiPixelsRef.current = new Uint8ClampedArray(roiImage.data);
+      const lifeImg = ctx.getImageData(lifeBox.rx, lifeBox.ry, lifeBox.rw, lifeBox.rh);
+      const manaImg = ctx.getImageData(manaBox.rx, manaBox.ry, manaBox.rw, manaBox.rh);
 
-      // Run real adaptive contrast preprocessing on the ROI patch and render into Inspector canvas
+      const lifeDiff = computeRegionDiffScore(prevLifePixelsRef.current, lifeImg.data);
+      const manaDiff = computeRegionDiffScore(prevManaPixelsRef.current, manaImg.data);
+      prevLifePixelsRef.current = new Uint8ClampedArray(lifeImg.data);
+      prevManaPixelsRef.current = new Uint8ClampedArray(manaImg.data);
+      const diffScore = Math.max(lifeDiff, manaDiff);
+
+      // Render active ROI (Life or Mana) preprocessed output into Inspector canvas
+      const activeBox = cur.activeRoiTarget === 'life' ? lifeBox : manaBox;
+      const activeImg = cur.activeRoiTarget === 'life' ? lifeImg : manaImg;
       if (ocrCanvas) {
-        if (ocrCanvas.width !== rw || ocrCanvas.height !== rh) {
-          ocrCanvas.width = rw;
-          ocrCanvas.height = rh;
+        if (ocrCanvas.width !== activeBox.rw || ocrCanvas.height !== activeBox.rh) {
+          ocrCanvas.width = activeBox.rw;
+          ocrCanvas.height = activeBox.rh;
         }
         const ocrCtx = ocrCanvas.getContext('2d');
         if (ocrCtx) {
           const processed = preprocessForOcr(
-            roiImage.data,
-            rw,
-            rh,
+            activeImg.data,
+            activeBox.rw,
+            activeBox.rh,
             cur.config.recognition.preprocessMode
           );
-          const outImg = new ImageData(processed, rw, rh);
+          const outImg = new ImageData(processed, activeBox.rw, activeBox.rh);
           ocrCtx.putImageData(outImg, 0, 0);
         }
       }
 
-      // Determine which simulated HUD lines fall meaningfully inside the user's defined ROI box
+      // Determine visible HUD lines inside Life ROI and Mana ROI independently
       const visibleLines: string[] = [];
       if (cur.sourceMode === 'simulator') {
         for (const line of hudLines) {
+          const box = line.side === 'life' ? lifeBox : manaBox;
           const lineCenterY = line.y + line.height / 2;
-          const overlapsX = rx <= 145 && rx + rw >= 75;
-          const overlapsY = lineCenterY >= ry && lineCenterY <= ry + rh;
+          const overlapsX = box.rx <= line.x + 120 && box.rx + box.rw >= line.x + 30;
+          const overlapsY = lineCenterY >= box.ry && lineCenterY <= box.ry + box.rh;
           if (overlapsX && overlapsY) {
             visibleLines.push(line.text);
           }
         }
       }
 
-      // Draw crisp interactive ROI frame overlay on main viewport
-      ctx.save();
-      ctx.strokeStyle = '#3B82F6';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
-
-      // Subtle dark mask outside ROI so reading window stands out cleanly
-      ctx.fillStyle = 'rgba(59, 130, 246, 0.08)';
-      ctx.fillRect(rx, ry, rw, rh);
-
-      // Corner ticks
-      const c = 8;
-      ctx.strokeStyle = '#F8FAFC';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(rx, ry + c);
-      ctx.lineTo(rx, ry);
-      ctx.lineTo(rx + c, ry);
-      ctx.moveTo(rx + rw - c, ry);
-      ctx.lineTo(rx + rw, ry);
-      ctx.lineTo(rx + rw, ry + c);
-      ctx.moveTo(rx, ry + rh - c);
-      ctx.lineTo(rx, ry + rh);
-      ctx.lineTo(rx + c, ry + rh);
-      ctx.moveTo(rx + rw - c, ry + rh);
-      ctx.lineTo(rx + rw, ry + rh);
-      ctx.lineTo(rx + rw, ry + rh - c);
-      ctx.stroke();
-
-      // Label above or below ROI
-      const labelY = ry > 22 ? ry - 18 : ry + rh + 4;
-      ctx.fillStyle = 'rgba(11, 13, 17, 0.86)';
-      ctx.fillRect(rx, labelY, 152, 16);
-      ctx.fillStyle = '#E2E8F0';
-      ctx.font = '11px "JetBrains Mono", monospace';
-      ctx.textBaseline = 'top';
-      ctx.fillText(`ROI ${rx},${ry} · ${rw}×${rh}`, rx + 5, labelY + 2);
-      ctx.restore();
+      // Draw BOTH crisp ROI overlays on main viewport
+      drawRoiOverlay(
+        ctx,
+        cur.config.lifeRoi,
+        '#EF4444',
+        'rgba(239, 68, 68, 0.09)',
+        'Life',
+        cur.activeRoiTarget === 'life'
+      );
+      drawRoiOverlay(
+        ctx,
+        cur.config.manaRoi,
+        '#3B82F6',
+        'rgba(59, 130, 246, 0.09)',
+        'Mana',
+        cur.activeRoiTarget === 'mana'
+      );
 
       cur.onFrameInspected({ diffScore, visibleLines });
     }, 68);
@@ -469,7 +532,6 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Mouse drag handlers to draw custom ROI directly on the canvas
   const getCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const scaleX = CANVAS_W / rect.width;
@@ -497,7 +559,8 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
       width: Math.max(32, Math.abs(pt.x - start.x)),
       height: Math.max(24, Math.abs(pt.y - start.y)),
     };
-    onUpdateConfig((prev) => ({ ...prev, roi: nextRoi }));
+    const key = activeRoiTarget === 'life' ? 'lifeRoi' : 'manaRoi';
+    onUpdateConfig((prev) => ({ ...prev, [key]: nextRoi }));
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -509,12 +572,14 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
     }
   };
 
-  const setRoiField = (field: keyof RoiRect, val: number) => {
+  const activeRoi = activeRoiTarget === 'life' ? config.lifeRoi : config.manaRoi;
+  const setActiveRoiField = (field: keyof RoiRect, val: number) => {
     if (!Number.isFinite(val)) return;
+    const key = activeRoiTarget === 'life' ? 'lifeRoi' : 'manaRoi';
     onUpdateConfig((prev) => ({
       ...prev,
-      roi: {
-        ...prev.roi,
+      [key]: {
+        ...prev[key],
         [field]: Math.max(field === 'width' || field === 'height' ? 24 : 0, Math.round(val)),
       },
     }));
@@ -533,13 +598,11 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
 
   return (
     <div className="mx-auto max-w-[1140px] space-y-5">
-      {/* Hidden video element for optional real screen capture */}
       <video ref={videoRef} className="hidden" muted playsInline />
 
-      {/* Top Toolbar: Source, Background stress-test, Line Shuffle, Focus Toggle */}
+      {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#12151C] px-4 py-3">
         <div className="flex flex-wrap items-center gap-3">
-          {/* Capture Source Switch */}
           <div className="inline-flex rounded-lg border border-white/[0.06] bg-[#0B0D11] p-0.5">
             <button
               type="button"
@@ -569,7 +632,6 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
             </button>
           </div>
 
-          {/* Background stress-test buttons */}
           {sourceMode === 'simulator' && (
             <div className="flex flex-wrap items-center gap-1">
               {BACKGROUND_OPTIONS.map((bg) => (
@@ -590,7 +652,6 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
           )}
         </div>
 
-        {/* Right Quick Controls */}
         <div className="flex flex-wrap items-center gap-2">
           {sourceMode === 'simulator' && (
             <button
@@ -635,9 +696,9 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
         </div>
       )}
 
-      {/* Main 2-Column Interactive ROI Workbench */}
+      {/* Main 2-Column Dual-ROI Workbench */}
       <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-12">
-        {/* Left: Interactive Game Viewport & ROI Drag Selection */}
+        {/* Left: Interactive Game Viewport & Dual ROI Drag Selection */}
         <section
           aria-labelledby="roi-canvas-heading"
           className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#12151C] p-5 lg:col-span-7"
@@ -647,21 +708,51 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
               <div className="flex items-center gap-2">
                 <Crosshair className="h-4 w-4 text-[#94A0B4]" />
                 <h2 id="roi-canvas-heading" className="font-display text-[15px] font-semibold text-[#F1F4F8]">
-                  Lesefenster (ROI) mit Maus aufziehen
+                  Life- & Mana-Lesefenster aufziehen
                 </h2>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateConfig((prev) => ({
-                    ...prev,
-                    roi: { x: 24, y: 22, width: 248, height: 112 },
-                  }))
-                }
-                className="text-[12px] text-[#94A0B4] transition-colors hover:text-[#F1F4F8]"
-              >
-                Auf HUD ausrichten
-              </button>
+
+              {/* Active ROI Selector Toggle */}
+              <div className="flex items-center gap-2">
+                <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0B0D11] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveRoiTarget('life')}
+                    className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
+                      activeRoiTarget === 'life'
+                        ? 'bg-[#EF4444]/20 text-[#FCA5A5]'
+                        : 'text-[#94A0B4] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    Life-Fenster
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveRoiTarget('mana')}
+                    className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors whitespace-nowrap ${
+                      activeRoiTarget === 'mana'
+                        ? 'bg-[#3B82F6]/20 text-[#93C5FD]'
+                        : 'text-[#94A0B4] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    Mana-Fenster
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateConfig((prev) => ({
+                      ...prev,
+                      lifeRoi: { x: 22, y: 26, width: 226, height: 102 },
+                      manaRoi: { x: 392, y: 26, width: 226, height: 102 },
+                    }))
+                  }
+                  className="text-[12px] text-[#94A0B4] transition-colors hover:text-[#F1F4F8] whitespace-nowrap"
+                >
+                  Ausrichten
+                </button>
+              </div>
             </div>
 
             {/* Interactive Canvas Surface */}
@@ -688,7 +779,9 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
               )}
             </div>
             <p className="text-[12px] text-[#94A0B4]">
-              Ziehe mit gedrückter Maustaste ein Rechteck über deine Lebens- und Mana-Zeilen. Die Koordinaten werden direkt in die Desktop-App übernommen.
+              Aktives Fenster: <span className={activeRoiTarget === 'life' ? 'text-[#FCA5A5] font-medium' : 'text-[#93C5FD] font-medium'}>
+                {activeRoiTarget === 'life' ? 'Life-Fenster (Rot)' : 'Mana-Fenster (Blau)'}
+              </span> — ziehe ein Rechteck über den jeweiligen Bereich. Beide Fenster werden direkt in die Desktop-App übernommen.
             </p>
           </div>
 
@@ -754,9 +847,11 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
             {/* Live Preprocessed OCR Canvas */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-[12px] text-[#94A0B4]">
-                <span>Bereinigter Ausschnitt (Hintergrund entfernt)</span>
+                <span>
+                  Bereinigter Ausschnitt ({activeRoiTarget === 'life' ? 'Life-Fenster' : 'Mana-Fenster'})
+                </span>
                 <span className="font-mono tabular-nums">
-                  {config.roi.width}×{config.roi.height}px
+                  {activeRoi.width}×{activeRoi.height}px
                 </span>
               </div>
               <div className="flex h-[108px] items-center justify-center overflow-hidden rounded-lg border border-white/[0.1] bg-[#F8FAFC] p-1">
@@ -771,7 +866,7 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
             {/* Filter strategy selector */}
             <div className="space-y-1.5">
               <label htmlFor="preprocess-mode-select" className="block text-[12px] font-medium text-[#CBD5E1]">
-                Hintergrund-Filter (OpenCV Pipeline)
+                Hintergrund-Filter (Kontur- & Kontrast-Pipeline)
               </label>
               <select
                 id="preprocess-mode-select"
@@ -800,13 +895,12 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
 
             {/* Live Parsed Vitals with Threshold Marker */}
             <div className="space-y-3 border-t border-white/[0.06] pt-4">
-              {/* Life reading */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[12.5px]">
                   <span className="font-medium text-[#E2E8F0]">
                     Leben{' '}
                     <span className="font-normal text-[#94A0B4]">
-                      {liveVitals.life ? `· Zeile ${liveVitals.life.lineIndex + 1}` : '· nicht im ROI'}
+                      {liveVitals.life ? `· Zeile ${liveVitals.life.lineIndex + 1}` : '· nicht im Life-ROI'}
                     </span>
                   </span>
                   <span className="font-mono text-[#F1F4F8] tabular-nums">
@@ -830,13 +924,12 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
                 </div>
               </div>
 
-              {/* Mana reading */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[12.5px]">
                   <span className="font-medium text-[#E2E8F0]">
                     Mana{' '}
                     <span className="font-normal text-[#94A0B4]">
-                      {liveVitals.mana ? `· Zeile ${liveVitals.mana.lineIndex + 1}` : '· nicht im ROI'}
+                      {liveVitals.mana ? `· Zeile ${liveVitals.mana.lineIndex + 1}` : '· nicht im Mana-ROI'}
                     </span>
                   </span>
                   <span className="font-mono text-[#F1F4F8] tabular-nums">
@@ -862,8 +955,16 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
             </div>
           </div>
 
-          {/* Fine ROI Coordinates & Keyword Matching */}
+          {/* Fine Active ROI Coordinates & Keyword Matching */}
           <div className="space-y-3 border-t border-white/[0.06] pt-4">
+            <div className="flex items-center justify-between text-[12px]">
+              <span className="font-medium text-[#CBD5E1]">
+                Koordinaten ({activeRoiTarget === 'life' ? 'Life-Fenster' : 'Mana-Fenster'})
+              </span>
+              <span className="font-mono text-[11px] text-[#94A0B4]">
+                {activeRoiTarget === 'life' ? 'Rot' : 'Blau'}
+              </span>
+            </div>
             <div className="grid grid-cols-4 gap-2">
               {(['x', 'y', 'width', 'height'] as const).map((field) => {
                 const labels: Record<keyof RoiRect, string> = {
@@ -877,8 +978,8 @@ export const VisionLabView: React.FC<VisionLabViewProps> = ({
                     <span className="block text-[11px] text-[#94A0B4]">{labels[field]}</span>
                     <input
                       type="number"
-                      value={config.roi[field]}
-                      onChange={(e) => setRoiField(field, Number(e.target.value))}
+                      value={activeRoi[field]}
+                      onChange={(e) => setActiveRoiField(field, Number(e.target.value))}
                       className="w-full rounded-md border border-white/[0.1] bg-[#0B0D11] px-2 py-1.5 font-mono text-[12px] text-[#F1F4F8] tabular-nums focus:border-[#3B82F6]"
                     />
                   </label>

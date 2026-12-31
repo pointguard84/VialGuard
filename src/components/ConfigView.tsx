@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Keyboard, RefreshCw, ShieldAlert } from 'lucide-react';
-import type { AppConfig, PotionRule, ThresholdMode } from '../engine/types';
+import {
+  AUTO_RANDOM_DELAY_MS,
+  type AppConfig,
+  type PotionRule,
+  type ThresholdMode,
+} from '../engine/types';
 import { generateTimingSamples } from '../engine/humanTiming';
 
 interface ConfigViewProps {
@@ -86,18 +91,26 @@ const PotionRulePanel: React.FC<PotionRulePanelProps> = ({
 }) => {
   const [sampleSeed, setSampleSeed] = useState(0);
 
+  const effectiveMaxCooldown = rule.cooldownMinMs + AUTO_RANDOM_DELAY_MS;
+
   const previewCooldowns = useMemo(() => {
     void sampleSeed;
-    return generateTimingSamples(rule.cooldownMinMs, rule.cooldownMaxMs, 5);
-  }, [rule.cooldownMinMs, rule.cooldownMaxMs, sampleSeed]);
-
-  const previewReactions = useMemo(() => {
-    void sampleSeed;
-    return generateTimingSamples(rule.reactionDelayMinMs, rule.reactionDelayMaxMs, 5);
-  }, [rule.reactionDelayMinMs, rule.reactionDelayMaxMs, sampleSeed]);
+    return generateTimingSamples(rule.cooldownMinMs, effectiveMaxCooldown, 5);
+  }, [rule.cooldownMinMs, effectiveMaxCooldown, sampleSeed]);
 
   const setField = <K extends keyof PotionRule>(key: K, val: PotionRule[K]) => {
     onChange({ ...rule, [key]: val });
+  };
+
+  const setMinCooldown = (minMs: number) => {
+    const safeMin = Math.max(50, Math.min(60000, Math.round(minMs)));
+    onChange({
+      ...rule,
+      cooldownMinMs: safeMin,
+      cooldownMaxMs: safeMin + AUTO_RANDOM_DELAY_MS,
+      reactionDelayMinMs: 0,
+      reactionDelayMaxMs: AUTO_RANDOM_DELAY_MS,
+    });
   };
 
   const handleModeChange = (mode: ThresholdMode) => {
@@ -238,11 +251,11 @@ const PotionRulePanel: React.FC<PotionRulePanelProps> = ({
           />
         </div>
 
-        {/* Humanized randomized timing controls */}
+        {/* Humanized randomized timing controls (+100ms automatic random delay) */}
         <div className="space-y-4 border-t border-white/[0.06] pt-4">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-medium text-[#E2E8F0]">
-              Zufällige Zeitabstände (Menschliches Profil)
+              Zeitabstand (automatisch +0–{AUTO_RANDOM_DELAY_MS} ms Zufall)
             </span>
             <button
               type="button"
@@ -254,66 +267,36 @@ const PotionRulePanel: React.FC<PotionRulePanelProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
-            {/* Cooldown */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {/* Single Minimum Cooldown input (+100ms random automatically applied) */}
             <div className="space-y-1.5">
-              <span className="block text-[12px] text-[#94A0B4]">Cooldown (ms)</span>
-              <div className="flex items-center gap-1.5">
+              <label
+                htmlFor={`${idPrefix}-min-delay-input`}
+                className="block text-[12px] text-[#94A0B4]"
+              >
+                Mindest-Abstand (ms)
+              </label>
+              <div className="flex items-center gap-2">
                 <input
+                  id={`${idPrefix}-min-delay-input`}
                   type="number"
-                  min={100}
+                  min={50}
                   max={60000}
                   step={50}
-                  aria-label={`${title} Cooldown Minimum in ms`}
+                  aria-label={`${title} Mindest-Abstand in ms`}
                   value={rule.cooldownMinMs}
-                  onChange={(e) => setField('cooldownMinMs', Math.max(100, Number(e.target.value) || 100))}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0D11] px-2.5 py-1.5 font-mono text-[12.5px] text-[#F1F4F8] tabular-nums focus:border-[#3B82F6]"
+                  onChange={(e) => setMinCooldown(Number(e.target.value) || 50)}
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0D11] px-3 py-1.5 font-mono text-[13px] text-[#F1F4F8] tabular-nums focus:border-[#3B82F6]"
                 />
-                <span className="text-[#4B5563]">–</span>
-                <input
-                  type="number"
-                  min={100}
-                  max={60000}
-                  step={50}
-                  aria-label={`${title} Cooldown Maximum in ms`}
-                  value={rule.cooldownMaxMs}
-                  onChange={(e) => setField('cooldownMaxMs', Math.max(100, Number(e.target.value) || 100))}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0D11] px-2.5 py-1.5 font-mono text-[12.5px] text-[#F1F4F8] tabular-nums focus:border-[#3B82F6]"
-                />
-              </div>
-            </div>
-
-            {/* Reaction delay */}
-            <div className="space-y-1.5">
-              <span className="block text-[12px] text-[#94A0B4]">Reaktions-Jitter (ms)</span>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="number"
-                  min={0}
-                  max={2000}
-                  step={5}
-                  aria-label={`${title} Reaktionsverzögerung Minimum in ms`}
-                  value={rule.reactionDelayMinMs}
-                  onChange={(e) => setField('reactionDelayMinMs', Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0D11] px-2.5 py-1.5 font-mono text-[12.5px] text-[#F1F4F8] tabular-nums focus:border-[#3B82F6]"
-                />
-                <span className="text-[#4B5563]">–</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={2000}
-                  step={5}
-                  aria-label={`${title} Reaktionsverzögerung Maximum in ms`}
-                  value={rule.reactionDelayMaxMs}
-                  onChange={(e) => setField('reactionDelayMaxMs', Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0D11] px-2.5 py-1.5 font-mono text-[12.5px] text-[#F1F4F8] tabular-nums focus:border-[#3B82F6]"
-                />
+                <span className="font-mono text-[12px] text-[#94A0B4] whitespace-nowrap shrink-0">
+                  +0–{AUTO_RANDOM_DELAY_MS} ms
+                </span>
               </div>
             </div>
 
             {/* Key hold duration */}
             <div className="space-y-1.5">
-              <span className="block text-[12px] text-[#94A0B4]">Haltedauer (ms)</span>
+              <span className="block text-[12px] text-[#94A0B4]">Tasten-Haltedauer (ms)</span>
               <div className="flex items-center gap-1.5">
                 <input
                   type="number"
@@ -343,15 +326,15 @@ const PotionRulePanel: React.FC<PotionRulePanelProps> = ({
           {/* Unboxed human sample preview */}
           <div className="space-y-1 pt-1 text-[12px] text-[#94A0B4]">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span>Beispiel-Cooldowns (Gauß-Verteilung):</span>
+              <span>Effektiver Bereich (Min + Zufall):</span>
               <span className="font-mono text-[#CBD5E1] tabular-nums">
-                {previewCooldowns.map((v) => `${(v / 1000).toFixed(2)}s`).join(' · ')}
+                {rule.cooldownMinMs} – {effectiveMaxCooldown} ms
               </span>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span>Beispiel-Reaktionszeiten:</span>
+              <span>Beispiel-Abstände:</span>
               <span className="font-mono text-[#CBD5E1] tabular-nums">
-                {previewReactions.map((v) => `+${v}ms`).join(' · ')}
+                {previewCooldowns.map((v) => `${v}ms`).join(' · ')}
               </span>
             </div>
           </div>

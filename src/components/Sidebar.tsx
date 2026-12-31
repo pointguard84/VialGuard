@@ -44,11 +44,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const sidebarContent = (
     <aside className="flex h-full w-[252px] shrink-0 flex-col border-r border-white/[0.07] bg-[#0E1117]">
-      {/* Brand header — single clean wordmark */}
+      {/* Brand header — icon + clean wordmark */}
       <div className="flex h-14 items-center justify-between border-b border-white/[0.07] px-5">
-        <span className="font-display text-[17px] font-semibold tracking-tight text-[#F1F4F8] whitespace-nowrap shrink-0">
-          VialGuard
-        </span>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img
+            src="/vialguard-icon.png"
+            alt="VialGuard Icon"
+            className="h-7 w-7 rounded-md shrink-0 object-cover"
+          />
+          <span className="font-display text-[17px] font-semibold tracking-tight text-[#F1F4F8] whitespace-nowrap shrink-0">
+            VialGuard
+          </span>
+        </div>
         <button
           type="button"
           onClick={onCloseMobile}
@@ -157,9 +164,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
           </div>
           <div className="flex items-center justify-between">
-            <span className="text-[#94A0B4]">Lesefenster</span>
+            <span className="text-[#94A0B4]">Life-Fenster</span>
             <span className="font-mono text-[#94A0B4] tabular-nums">
-              {config.roi.width}×{config.roi.height} px
+              {config.lifeRoi.width}×{config.lifeRoi.height} px
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#94A0B4]">Mana-Fenster</span>
+            <span className="font-mono text-[#94A0B4] tabular-nums">
+              {config.manaRoi.width}×{config.manaRoi.height} px
             </span>
           </div>
         </div>
