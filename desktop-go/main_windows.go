@@ -4,7 +4,9 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,14 +38,34 @@ const (
 type desktopApp struct {
 	hInstance uintptr
 	hwnd      uintptr
+	dpiScale  float64
 
-	fontRegular uintptr
-	fontBold    uintptr
-	fontMono    uintptr
-	brushBg     uintptr
-	brushCard   uintptr
-	brushInput  uintptr
+	fontRegular  uintptr
+	fontSemiBold uintptr
+	fontTitle    uintptr
+	fontMono     uintptr
 
+	brushBg          uintptr
+	brushCard        uintptr
+	brushInput       uintptr
+	brushBtnSec      uintptr
+	brushBtnSecDown  uintptr
+	brushBtnBlue     uintptr
+	brushBtnBlueDown uintptr
+	brushBtnRed      uintptr
+	brushBtnRedDown  uintptr
+
+	penCardBorder  uintptr
+	penInputBorder uintptr
+	penBtnBorder   uintptr
+
+	cardRect   RECT
+	inputRects []RECT
+
+	headerControls map[uintptr]bool
+	mutedControls  map[uintptr]bool
+
+	lblTitle     uintptr
 	lblStatus    uintptr
 	lblRoi       uintptr
 	editProc     uintptr
@@ -60,40 +82,74 @@ type desktopApp struct {
 	btnUpdate    uintptr
 	btnToggle    uintptr
 
-	cfgMu       sync.RWMutex
-	cfg         AppConfig
-	running     atomic.Bool
-	statusMu    sync.Mutex
-	statusText  string
+	cfgMu      sync.RWMutex
+	cfg        AppConfig
+	running    atomic.Bool
+	statusMu   sync.Mutex
+	statusText string
 }
 
 var app *desktopApp
 
+func (a *desktopApp) sc(px int) int32 {
+	return int32(math.Round(float64(px) * a.dpiScale))
+}
+
 func main() {
+	// CRITICAL: Win32 window message queues are strictly OS-thread-affine.
+	// Without LockOSThread, Go migrates main() across OS threads causing instant "Keine Rückmeldung" hangs!
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	procSetProcessDPIAware.Call()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	cfg := LoadConfig()
 
 	app = &desktopApp{
-		hInstance:  hInst,
-		cfg:        cfg,
-		statusText: "Bereit",
+		hInstance:      hInst,
+		dpiScale:       getSystemDPIScale(),
+		cfg:            cfg,
+		statusText:     "Bereit",
+		headerControls: make(map[uintptr]bool),
+		mutedControls:  make(map[uintptr]bool),
 	}
 
-	app.fontRegular = createUIFont("Segoe UI", 16, 400)
-	app.fontBold = createUIFont("Segoe UI", 22, 600)
-	app.fontMono = createUIFont("Consolas", 15, 400)
+	app.fontRegular = createUIFont("Segoe UI", app.sc(15), 400)
+	app.fontSemiBold = createUIFont("Segoe UI", app.sc(15), 600)
+	app.fontTitle = createUIFont("Segoe UI", app.sc(22), 600)
+	app.fontMono = createUIFont("Consolas", app.sc(14), 400)
+
 	app.brushBg, _, _ = procCreateSolidBrush.Call(rgb(11, 13, 17))
 	app.brushCard, _, _ = procCreateSolidBrush.Call(rgb(18, 21, 28))
-	app.brushInput, _, _ = procCreateSolidBrush.Call(rgb(14, 17, 23))
+	app.brushInput, _, _ = procCreateSolidBrush.Call(rgb(11, 13, 17))
+	app.brushBtnSec, _, _ = procCreateSolidBrush.Call(rgb(26, 31, 42))
+	app.brushBtnSecDown, _, _ = procCreateSolidBrush.Call(rgb(36, 43, 58))
+	app.brushBtnBlue, _, _ = procCreateSolidBrush.Call(rgb(37, 99, 235))
+	app.brushBtnBlueDown, _, _ = procCreateSolidBrush.Call(rgb(29, 78, 216))
+	app.brushBtnRed, _, _ = procCreateSolidBrush.Call(rgb(220, 38, 38))
+	app.brushBtnRedDown, _, _ = procCreateSolidBrush.Call(rgb(185, 28, 28))
+
+	app.penCardBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(36, 43, 56))
+	app.penInputBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(48, 58, 76))
+	app.penBtnBorder, _, _ = procCreatePen.Call(PS_SOLID, 1, rgb(52, 63, 82))
 
 	defer procDeleteObject.Call(app.fontRegular)
-	defer procDeleteObject.Call(app.fontBold)
+	defer procDeleteObject.Call(app.fontSemiBold)
+	defer procDeleteObject.Call(app.fontTitle)
 	defer procDeleteObject.Call(app.fontMono)
 	defer procDeleteObject.Call(app.brushBg)
 	defer procDeleteObject.Call(app.brushCard)
 	defer procDeleteObject.Call(app.brushInput)
+	defer procDeleteObject.Call(app.brushBtnSec)
+	defer procDeleteObject.Call(app.brushBtnSecDown)
+	defer procDeleteObject.Call(app.brushBtnBlue)
+	defer procDeleteObject.Call(app.brushBtnBlueDown)
+	defer procDeleteObject.Call(app.brushBtnRed)
+	defer procDeleteObject.Call(app.brushBtnRedDown)
+	defer procDeleteObject.Call(app.penCardBorder)
+	defer procDeleteObject.Call(app.penInputBorder)
+	defer procDeleteObject.Call(app.penBtnBorder)
 
 	className := utf16Ptr("VialGuardMainWindow")
 	arrowCursor, _, _ := procLoadCursorW.Call(0, IDC_ARROW)
@@ -107,13 +163,20 @@ func main() {
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
+	winW := app.sc(620)
+	winH := app.sc(615)
+	scrW, _, _ := procGetSystemMetrics.Call(SM_CXSCREEN)
+	scrH, _, _ := procGetSystemMetrics.Call(SM_CYSCREEN)
+	posX := maxInt(40, (int(scrW)-int(winW))/2)
+	posY := maxInt(40, (int(scrH)-int(winH))/2)
+
 	winTitle := fmt.Sprintf("VialGuard v%s", strings.TrimLeft(cfg.Updater.CurrentVersion, "vV"))
 	hwnd, _, _ := procCreateWindowExW.Call(
-		0,
+		WS_EX_CONTROLPARENT,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(utf16Ptr(winTitle))),
-		WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_VISIBLE,
-		180, 120, 560, 585,
+		WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,
+		uintptr(posX), uintptr(posY), uintptr(winW), uintptr(winH),
 		0, 0, hInst, 0,
 	)
 	if hwnd == 0 {
@@ -121,9 +184,13 @@ func main() {
 	}
 	app.hwnd = hwnd
 
-	// Enable Windows 10/11 native dark title bar
+	// Enable native dark title bar on Windows 10 & Windows 11
 	var darkMode int32 = 1
-	procDwmSetWindowAttribute.Call(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, uintptr(unsafe.Pointer(&darkMode)), 4)
+	hr, _, _ := procDwmSetWindowAttribute.Call(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, uintptr(unsafe.Pointer(&darkMode)), 4)
+	if hr != 0 {
+		procDwmSetWindowAttribute.Call(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, uintptr(unsafe.Pointer(&darkMode)), 4)
+	}
+	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_FRAMECHANGED)
 
 	app.buildControls(hwnd)
 	procShowWindow.Call(hwnd, SW_SHOW)
@@ -135,8 +202,11 @@ func main() {
 		if int32(ret) <= 0 {
 			break
 		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		isDlg, _, _ := procIsDialogMessageW.Call(hwnd, uintptr(unsafe.Pointer(&m)))
+		if isDlg == 0 {
+			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
 	}
 }
 
@@ -152,12 +222,12 @@ func createUIFont(name string, height int32, weight int32) uintptr {
 	return f
 }
 
-func (a *desktopApp) createStatic(parent uintptr, text string, x, y, w, h int32, font uintptr) uintptr {
+func (a *desktopApp) createStatic(parent uintptr, text string, x, y, w, h int32, font uintptr, extraStyle uintptr) uintptr {
 	ctrl, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(utf16Ptr("STATIC"))),
 		uintptr(unsafe.Pointer(utf16Ptr(text))),
-		WS_CHILD|WS_VISIBLE,
+		WS_CHILD|WS_VISIBLE|extraStyle,
 		uintptr(x), uintptr(y), uintptr(w), uintptr(h),
 		parent, 0, a.hInstance, 0,
 	)
@@ -166,42 +236,58 @@ func (a *desktopApp) createStatic(parent uintptr, text string, x, y, w, h int32,
 }
 
 func (a *desktopApp) createEdit(parent uintptr, text string, x, y, w, h int32, id uintptr) uintptr {
+	padX := a.sc(7)
+	padY := a.sc(5)
 	ctrl, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(utf16Ptr("EDIT"))),
 		uintptr(unsafe.Pointer(utf16Ptr(text))),
-		WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,
-		uintptr(x), uintptr(y), uintptr(w), uintptr(h),
+		WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
+		uintptr(x+padX), uintptr(y+padY), uintptr(w-padX*2), uintptr(h-padY*2),
 		parent, id, a.hInstance, 0,
 	)
 	procSendMessageW.Call(ctrl, WM_SETFONT, a.fontMono, 1)
+	a.inputRects = append(a.inputRects, RECT{Left: x, Top: y, Right: x + w, Bottom: y + h})
 	return ctrl
 }
 
-func (a *desktopApp) createButton(parent uintptr, text string, x, y, w, h int32, id uintptr) uintptr {
+func (a *desktopApp) createOwnerDrawButton(parent uintptr, text string, x, y, w, h int32, id uintptr) uintptr {
 	ctrl, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(utf16Ptr("BUTTON"))),
 		uintptr(unsafe.Pointer(utf16Ptr(text))),
-		WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,
+		WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
 		uintptr(x), uintptr(y), uintptr(w), uintptr(h),
 		parent, id, a.hInstance, 0,
 	)
-	procSendMessageW.Call(ctrl, WM_SETFONT, a.fontRegular, 1)
+	procSendMessageW.Call(ctrl, WM_SETFONT, a.fontSemiBold, 1)
 	return ctrl
 }
 
 func (a *desktopApp) buildControls(hwnd uintptr) {
 	cfg := a.getConfig()
 
-	a.createStatic(hwnd, fmt.Sprintf("VialGuard v%s", strings.TrimLeft(cfg.Updater.CurrentVersion, "vV")), 24, 18, 220, 28, a.fontBold)
-	a.lblStatus = a.createStatic(hwnd, "Bereit", 240, 23, 290, 22, a.fontRegular)
+	// Top header bar
+	a.lblTitle = a.createStatic(hwnd, fmt.Sprintf("VialGuard v%s", strings.TrimLeft(cfg.Updater.CurrentVersion, "vV")), a.sc(24), a.sc(18), a.sc(210), a.sc(28), a.fontTitle, 0)
+	a.headerControls[a.lblTitle] = true
 
-	y := int32(64)
-	rowStep := int32(38)
+	a.lblStatus = a.createStatic(hwnd, "Bereit", a.sc(240), a.sc(24), a.sc(340), a.sc(22), a.fontRegular, SS_RIGHT)
+	a.headerControls[a.lblStatus] = true
+	a.mutedControls[a.lblStatus] = true
+
+	// Elevated dark card area
+	a.cardRect = RECT{
+		Left:   a.sc(24),
+		Top:    a.sc(60),
+		Right:  a.sc(580),
+		Bottom: a.sc(504),
+	}
+
+	y := 76
+	rowStep := 38
 	addRow := func(label, val string, id uintptr) uintptr {
-		a.createStatic(hwnd, label, 24, y+4, 250, 22, a.fontRegular)
-		ed := a.createEdit(hwnd, val, 290, y, 240, 26, id)
+		a.createStatic(hwnd, label, a.sc(42), a.sc(y+5), a.sc(268), a.sc(22), a.fontRegular, 0)
+		ed := a.createEdit(hwnd, val, a.sc(318), a.sc(y), a.sc(244), a.sc(30), id)
 		y += rowStep
 		return ed
 	}
@@ -221,25 +307,28 @@ func (a *desktopApp) buildControls(hwnd uintptr) {
 		uintptr(unsafe.Pointer(utf16Ptr("BUTTON"))),
 		uintptr(unsafe.Pointer(utf16Ptr("Sofort automatisch pausieren bei Fokusverlust"))),
 		WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
-		24, uintptr(y+4), 460, 24,
+		uintptr(a.sc(42)), uintptr(a.sc(y+8)), uintptr(a.sc(510)), uintptr(a.sc(24)),
 		hwnd, idChkFocus, a.hInstance, 0,
 	)
 	procSendMessageW.Call(a.chkFocus, WM_SETFONT, a.fontRegular, 1)
 	if cfg.PauseOnFocusLoss {
 		procSendMessageW.Call(a.chkFocus, BM_SETCHECK, BST_CHECKED, 0)
 	}
-	y += 38
+	y += 42
 
 	a.lblRoi = a.createStatic(
 		hwnd,
-		fmt.Sprintf("Lesefenster (ROI): X=%d  Y=%d  B=%d  H=%d", cfg.ROI.X, cfg.ROI.Y, cfg.ROI.Width, cfg.ROI.Height),
-		24, y, 506, 22, a.fontMono,
+		fmt.Sprintf("Lesefenster (ROI):  X=%d   Y=%d   B=%d   H=%d", cfg.ROI.X, cfg.ROI.Y, cfg.ROI.Width, cfg.ROI.Height),
+		a.sc(42), a.sc(y), a.sc(516), a.sc(22), a.fontMono, 0,
 	)
-	y += 36
+	a.mutedControls[a.lblRoi] = true
 
-	a.btnROI = a.createButton(hwnd, "Lesefenster definieren", 24, y, 162, 36, idBtnROI)
-	a.btnUpdate = a.createButton(hwnd, "Nach Updates suchen", 196, y, 162, 36, idBtnUpdate)
-	a.btnToggle = a.createButton(hwnd, "Starten", 368, y, 162, 36, idBtnToggle)
+	// Bottom action bar (3 crisp owner-drawn flat buttons)
+	btnY := a.sc(518)
+	btnH := a.sc(38)
+	a.btnROI = a.createOwnerDrawButton(hwnd, "Lesefenster definieren", a.sc(24), btnY, a.sc(178), btnH, idBtnROI)
+	a.btnUpdate = a.createOwnerDrawButton(hwnd, "Nach Updates suchen", a.sc(213), btnY, a.sc(178), btnH, idBtnUpdate)
+	a.btnToggle = a.createOwnerDrawButton(hwnd, "Starten", a.sc(402), btnY, a.sc(178), btnH, idBtnToggle)
 }
 
 func thresholdUnit(mode string) string {
@@ -313,12 +402,14 @@ func (a *desktopApp) toggleMonitor() {
 	if a.running.Load() {
 		a.running.Store(false)
 		setWindowText(a.btnToggle, "Starten")
+		procInvalidateRect.Call(a.btnToggle, 0, 1)
 		a.setStatus("Gestoppt")
 		return
 	}
 	a.syncFormToConfig()
 	a.running.Store(true)
 	setWindowText(a.btnToggle, "Stoppen")
+	procInvalidateRect.Call(a.btnToggle, 0, 1)
 	a.setStatus("Ueberwachung gestartet...")
 	go a.monitorLoop()
 }
@@ -346,7 +437,7 @@ func (a *desktopApp) monitorLoop() {
 
 		// Instant auto-pause when chosen app is not in foreground
 		if !IsTargetAppFocused(cfg) {
-			a.setStatus("Pausiert — Ziel-App nicht im Vordergrund")
+			a.setStatus("Pausiert — nicht im Vordergrund")
 			time.Sleep(75 * time.Millisecond)
 			continue
 		}
@@ -412,21 +503,142 @@ func formatVital(r *VitalReading) string {
 	return fmt.Sprintf("%.0f", r.Current)
 }
 
+func (a *desktopApp) drawOwnerButton(dis *DRAWITEMSTRUCT) {
+	hdc := dis.HDC
+	rc := dis.RcItem
+	pressed := (dis.ItemState & ODS_SELECTED) != 0
+
+	// Clear outer button area with main background first so rounded corners look seamless
+	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), a.brushBg)
+
+	var fillBrush uintptr
+	var borderPen uintptr
+	var textColor uintptr
+
+	switch dis.CtlID {
+	case idBtnToggle:
+		if a.running.Load() {
+			if pressed {
+				fillBrush = a.brushBtnRedDown
+			} else {
+				fillBrush = a.brushBtnRed
+			}
+		} else {
+			if pressed {
+				fillBrush = a.brushBtnBlueDown
+			} else {
+				fillBrush = a.brushBtnBlue
+			}
+		}
+		borderPen = a.penCardBorder
+		textColor = rgb(255, 255, 255)
+	default:
+		if pressed {
+			fillBrush = a.brushBtnSecDown
+		} else {
+			fillBrush = a.brushBtnSec
+		}
+		borderPen = a.penBtnBorder
+		textColor = rgb(241, 244, 248)
+	}
+
+	oldBrush, _, _ := procSelectObject.Call(hdc, fillBrush)
+	oldPen, _, _ := procSelectObject.Call(hdc, borderPen)
+	radius := a.sc(8)
+	procRoundRect.Call(
+		hdc,
+		uintptr(rc.Left), uintptr(rc.Top),
+		uintptr(rc.Right), uintptr(rc.Bottom),
+		uintptr(radius), uintptr(radius),
+	)
+	procSelectObject.Call(hdc, oldBrush)
+	procSelectObject.Call(hdc, oldPen)
+
+	text := getWindowText(dis.HwndItem)
+	oldFont, _, _ := procSelectObject.Call(hdc, a.fontSemiBold)
+	procSetBkMode.Call(hdc, TRANSPARENT)
+	procSetTextColor.Call(hdc, textColor)
+	procDrawTextW.Call(
+		hdc,
+		uintptr(unsafe.Pointer(utf16Ptr(text))),
+		^uintptr(0), // -1 (null-terminated)
+		uintptr(unsafe.Pointer(&rc)),
+		DT_CENTER|DT_VCENTER|DT_SINGLELINE,
+	)
+	procSelectObject.Call(hdc, oldFont)
+}
+
 func mainWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	if app == nil {
+		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+		return r
+	}
+
 	switch msg {
+	case WM_ERASEBKGND:
+		// Handled cleanly in WM_PAINT to eliminate flicker
+		return 1
+	case WM_PAINT:
+		var ps PAINTSTRUCT
+		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&ps.RcPaint)), app.brushBg)
+
+		// Draw elevated dark card panel
+		oldBrush, _, _ := procSelectObject.Call(hdc, app.brushCard)
+		oldPen, _, _ := procSelectObject.Call(hdc, app.penCardBorder)
+		rCard := app.sc(10)
+		procRoundRect.Call(
+			hdc,
+			uintptr(app.cardRect.Left), uintptr(app.cardRect.Top),
+			uintptr(app.cardRect.Right), uintptr(app.cardRect.Bottom),
+			uintptr(rCard), uintptr(rCard),
+		)
+
+		// Draw crisp dark bordered containers around every Edit input
+		procSelectObject.Call(hdc, app.brushInput)
+		procSelectObject.Call(hdc, app.penInputBorder)
+		rInput := app.sc(6)
+		for _, rc := range app.inputRects {
+			procRoundRect.Call(
+				hdc,
+				uintptr(rc.Left), uintptr(rc.Top),
+				uintptr(rc.Right), uintptr(rc.Bottom),
+				uintptr(rInput), uintptr(rInput),
+			)
+		}
+
+		procSelectObject.Call(hdc, oldBrush)
+		procSelectObject.Call(hdc, oldPen)
+		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		return 0
+	case WM_DRAWITEM:
+		if lParam != 0 {
+			dis := (*DRAWITEMSTRUCT)(unsafe.Pointer(lParam))
+			app.drawOwnerButton(dis)
+			return 1
+		}
 	case WM_CTLCOLORSTATIC:
-		procSetTextColor.Call(wParam, rgb(226, 232, 240))
-		procSetBkColor.Call(wParam, rgb(11, 13, 17))
-		procSetBkMode.Call(wParam, TRANSPARENT)
-		return app.brushBg
+		ctrl := lParam
+		if app.mutedControls[ctrl] {
+			procSetTextColor.Call(wParam, rgb(148, 160, 180))
+		} else {
+			procSetTextColor.Call(wParam, rgb(226, 232, 240))
+		}
+		procSetBkMode.Call(wParam, OPAQUE)
+		if app.headerControls[ctrl] {
+			procSetBkColor.Call(wParam, rgb(11, 13, 17))
+			return app.brushBg
+		}
+		procSetBkColor.Call(wParam, rgb(18, 21, 28))
+		return app.brushCard
 	case WM_CTLCOLOREDIT:
 		procSetTextColor.Call(wParam, rgb(241, 244, 248))
-		procSetBkColor.Call(wParam, rgb(14, 17, 23))
+		procSetBkColor.Call(wParam, rgb(11, 13, 17))
 		return app.brushInput
 	case WM_CTLCOLORBTN:
-		procSetTextColor.Call(wParam, rgb(241, 244, 248))
-		procSetBkColor.Call(wParam, rgb(11, 13, 17))
-		return app.brushBg
+		procSetTextColor.Call(wParam, rgb(226, 232, 240))
+		procSetBkColor.Call(wParam, rgb(18, 21, 28))
+		return app.brushCard
 	case wmUpdateStatus:
 		app.statusMu.Lock()
 		txt := app.statusText
@@ -435,6 +647,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmSyncStopped:
 		setWindowText(app.btnToggle, "Starten")
+		procInvalidateRect.Call(app.btnToggle, 0, 1)
 		return 0
 	case WM_COMMAND:
 		id := wParam & 0xFFFF
@@ -446,7 +659,7 @@ func mainWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				app.cfg.ROI = rect
 				_ = SaveConfig(app.cfg)
 				app.cfgMu.Unlock()
-				setWindowText(app.lblRoi, fmt.Sprintf("Lesefenster (ROI): X=%d  Y=%d  B=%d  H=%d", rect.X, rect.Y, rect.Width, rect.Height))
+				setWindowText(app.lblRoi, fmt.Sprintf("Lesefenster (ROI):  X=%d   Y=%d   B=%d   H=%d", rect.X, rect.Y, rect.Width, rect.Height))
 				app.setStatus("Lesefenster aktualisiert")
 			}
 		case idBtnUpdate:

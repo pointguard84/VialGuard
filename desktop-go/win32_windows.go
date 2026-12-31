@@ -16,39 +16,42 @@ var (
 	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
 	modDwmapi   = syscall.NewLazyDLL("dwmapi.dll")
 
-	procRegisterClassExW            = modUser32.NewProc("RegisterClassExW")
-	procCreateWindowExW             = modUser32.NewProc("CreateWindowExW")
-	procDefWindowProcW              = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW                 = modUser32.NewProc("GetMessageW")
-	procTranslateMessage            = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW            = modUser32.NewProc("DispatchMessageW")
-	procPostQuitMessage             = modUser32.NewProc("PostQuitMessage")
-	procPostMessageW                = modUser32.NewProc("PostMessageW")
-	procSendMessageW                = modUser32.NewProc("SendMessageW")
-	procSetWindowTextW              = modUser32.NewProc("SetWindowTextW")
-	procGetWindowTextW              = modUser32.NewProc("GetWindowTextW")
-	procGetWindowTextLengthW        = modUser32.NewProc("GetWindowTextLengthW")
-	procShowWindow                  = modUser32.NewProc("ShowWindow")
-	procUpdateWindow                = modUser32.NewProc("UpdateWindow")
-	procDestroyWindow               = modUser32.NewProc("DestroyWindow")
-	procLoadCursorW                 = modUser32.NewProc("LoadCursorW")
-	procGetForegroundWindow         = modUser32.NewProc("GetForegroundWindow")
-	procGetWindowThreadProcessId    = modUser32.NewProc("GetWindowThreadProcessId")
-	procSendInput                   = modUser32.NewProc("SendInput")
-	procMapVirtualKeyW              = modUser32.NewProc("MapVirtualKeyW")
-	procGetAsyncKeyState            = modUser32.NewProc("GetAsyncKeyState")
-	procGetDC                       = modUser32.NewProc("GetDC")
-	procReleaseDC                   = modUser32.NewProc("ReleaseDC")
-	procGetSystemMetrics            = modUser32.NewProc("GetSystemMetrics")
-	procSetLayeredWindowAttributes  = modUser32.NewProc("SetLayeredWindowAttributes")
-	procSetCapture                  = modUser32.NewProc("SetCapture")
-	procReleaseCapture              = modUser32.NewProc("ReleaseCapture")
-	procInvalidateRect              = modUser32.NewProc("InvalidateRect")
-	procBeginPaint                  = modUser32.NewProc("BeginPaint")
-	procEndPaint                    = modUser32.NewProc("EndPaint")
-	procFillRect                    = modUser32.NewProc("FillRect")
-	procFrameRect                   = modUser32.NewProc("FrameRect")
-	procSetProcessDPIAware          = modUser32.NewProc("SetProcessDPIAware")
+	procRegisterClassExW           = modUser32.NewProc("RegisterClassExW")
+	procCreateWindowExW            = modUser32.NewProc("CreateWindowExW")
+	procDefWindowProcW             = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW                = modUser32.NewProc("GetMessageW")
+	procTranslateMessage           = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW           = modUser32.NewProc("DispatchMessageW")
+	procIsDialogMessageW           = modUser32.NewProc("IsDialogMessageW")
+	procPostQuitMessage            = modUser32.NewProc("PostQuitMessage")
+	procPostMessageW               = modUser32.NewProc("PostMessageW")
+	procSendMessageW               = modUser32.NewProc("SendMessageW")
+	procSetWindowTextW             = modUser32.NewProc("SetWindowTextW")
+	procGetWindowTextW             = modUser32.NewProc("GetWindowTextW")
+	procGetWindowTextLengthW       = modUser32.NewProc("GetWindowTextLengthW")
+	procShowWindow                 = modUser32.NewProc("ShowWindow")
+	procUpdateWindow               = modUser32.NewProc("UpdateWindow")
+	procDestroyWindow              = modUser32.NewProc("DestroyWindow")
+	procSetWindowPos               = modUser32.NewProc("SetWindowPos")
+	procLoadCursorW                = modUser32.NewProc("LoadCursorW")
+	procGetForegroundWindow        = modUser32.NewProc("GetForegroundWindow")
+	procGetWindowThreadProcessId   = modUser32.NewProc("GetWindowThreadProcessId")
+	procSendInput                  = modUser32.NewProc("SendInput")
+	procMapVirtualKeyW             = modUser32.NewProc("MapVirtualKeyW")
+	procGetAsyncKeyState           = modUser32.NewProc("GetAsyncKeyState")
+	procGetDC                      = modUser32.NewProc("GetDC")
+	procReleaseDC                  = modUser32.NewProc("ReleaseDC")
+	procGetSystemMetrics           = modUser32.NewProc("GetSystemMetrics")
+	procSetLayeredWindowAttributes = modUser32.NewProc("SetLayeredWindowAttributes")
+	procSetCapture                 = modUser32.NewProc("SetCapture")
+	procReleaseCapture             = modUser32.NewProc("ReleaseCapture")
+	procInvalidateRect             = modUser32.NewProc("InvalidateRect")
+	procBeginPaint                 = modUser32.NewProc("BeginPaint")
+	procEndPaint                   = modUser32.NewProc("EndPaint")
+	procFillRect                   = modUser32.NewProc("FillRect")
+	procFrameRect                  = modUser32.NewProc("FrameRect")
+	procDrawTextW                  = modUser32.NewProc("DrawTextW")
+	procSetProcessDPIAware         = modUser32.NewProc("SetProcessDPIAware")
 
 	procCreateCompatibleDC = modGdi32.NewProc("CreateCompatibleDC")
 	procCreateDIBSection   = modGdi32.NewProc("CreateDIBSection")
@@ -57,10 +60,13 @@ var (
 	procDeleteObject       = modGdi32.NewProc("DeleteObject")
 	procDeleteDC           = modGdi32.NewProc("DeleteDC")
 	procCreateSolidBrush   = modGdi32.NewProc("CreateSolidBrush")
+	procCreatePen          = modGdi32.NewProc("CreatePen")
+	procRoundRect          = modGdi32.NewProc("RoundRect")
 	procCreateFontW        = modGdi32.NewProc("CreateFontW")
 	procSetTextColor       = modGdi32.NewProc("SetTextColor")
 	procSetBkColor         = modGdi32.NewProc("SetBkColor")
 	procSetBkMode          = modGdi32.NewProc("SetBkMode")
+	procGetDeviceCaps      = modGdi32.NewProc("GetDeviceCaps")
 
 	procGetModuleHandleW           = modKernel32.NewProc("GetModuleHandleW")
 	procOpenProcess                = modKernel32.NewProc("OpenProcess")
@@ -80,54 +86,80 @@ const (
 	WS_TABSTOP     = 0x00010000
 	WS_BORDER      = 0x00800000
 	WS_POPUP       = 0x80000000
+	WS_CLIPCHILDREN = 0x02000000
 
-	WS_EX_TOPMOST = 0x00000008
-	WS_EX_LAYERED = 0x00080000
+	WS_EX_TOPMOST       = 0x00000008
+	WS_EX_LAYERED       = 0x00080000
+	WS_EX_CONTROLPARENT = 0x00010000
 
-	ES_AUTOHSCROLL = 0x0080
-	BS_PUSHBUTTON  = 0x00000000
+	SS_RIGHT        = 0x0002
+	ES_AUTOHSCROLL  = 0x0080
+	BS_PUSHBUTTON   = 0x00000000
 	BS_AUTOCHECKBOX = 0x00000003
-	BM_GETCHECK    = 0x00F0
-	BM_SETCHECK    = 0x00F1
-	BST_CHECKED    = 1
+	BS_OWNERDRAW    = 0x0000000B
+	BM_GETCHECK     = 0x00F0
+	BM_SETCHECK     = 0x00F1
+	BST_CHECKED     = 1
 
-	WM_DESTROY       = 0x0002
-	WM_PAINT         = 0x000F
-	WM_CLOSE         = 0x0010
-	WM_SETFONT       = 0x0030
-	WM_KEYDOWN       = 0x0100
-	WM_COMMAND       = 0x0111
-	WM_CTLCOLOREDIT  = 0x0133
-	WM_CTLCOLORBTN   = 0x0135
+	ODS_SELECTED = 0x0001
+	ODS_FOCUS    = 0x0010
+
+	DT_CENTER     = 0x00000001
+	DT_VCENTER    = 0x00000004
+	DT_SINGLELINE = 0x00000020
+
+	WM_DESTROY        = 0x0002
+	WM_PAINT          = 0x000F
+	WM_CLOSE          = 0x0010
+	WM_ERASEBKGND     = 0x0014
+	WM_DRAWITEM       = 0x002B
+	WM_SETFONT        = 0x0030
+	WM_KEYDOWN        = 0x0100
+	WM_COMMAND        = 0x0111
+	WM_CTLCOLOREDIT   = 0x0133
+	WM_CTLCOLORBTN    = 0x0135
 	WM_CTLCOLORSTATIC = 0x0138
-	WM_MOUSEMOVE     = 0x0200
-	WM_LBUTTONDOWN   = 0x0201
-	WM_LBUTTONUP     = 0x0202
-	WM_APP           = 0x8000
+	WM_MOUSEMOVE      = 0x0200
+	WM_LBUTTONDOWN    = 0x0201
+	WM_LBUTTONUP      = 0x0202
+	WM_APP            = 0x8000
 
 	SW_SHOW = 5
+
+	SWP_NOSIZE       = 0x0001
+	SWP_NOMOVE       = 0x0002
+	SWP_NOZORDER     = 0x0004
+	SWP_FRAMECHANGED = 0x0020
 
 	IDC_ARROW = 32512
 	IDC_CROSS = 32515
 
+	SM_CXSCREEN        = 0
+	SM_CYSCREEN        = 1
 	SM_XVIRTUALSCREEN  = 76
 	SM_YVIRTUALSCREEN  = 77
 	SM_CXVIRTUALSCREEN = 78
 	SM_CYVIRTUALSCREEN = 79
 
-	LWA_ALPHA = 0x00000002
-	SRCCOPY   = 0x00CC0020
-	BI_RGB    = 0
+	LOGPIXELSX = 88
+
+	LWA_ALPHA      = 0x00000002
+	SRCCOPY        = 0x00CC0020
+	BI_RGB         = 0
 	DIB_RGB_COLORS = 0
 
-	INPUT_KEYBOARD  = 1
-	KEYEVENTF_KEYUP = 0x0002
+	PS_SOLID    = 0
+	TRANSPARENT = 1
+	OPAQUE      = 2
+
+	INPUT_KEYBOARD     = 1
+	KEYEVENTF_KEYUP    = 0x0002
 	KEYEVENTF_SCANCODE = 0x0008
-	MAPVK_VK_TO_VSC = 0
+	MAPVK_VK_TO_VSC    = 0
 
 	PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 	DWMWA_USE_IMMERSIVE_DARK_MODE     = 20
-	TRANSPARENT                       = 1
+	DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19
 	VK_ESCAPE                         = 0x1B
 )
 
@@ -164,12 +196,24 @@ type MSG struct {
 }
 
 type PAINTSTRUCT struct {
-	Hdc        uintptr
-	FErase     int32
-	RcPaint    RECT
-	FRestore   int32
-	FIncUpdate int32
+	Hdc         uintptr
+	FErase      int32
+	RcPaint     RECT
+	FRestore    int32
+	FIncUpdate  int32
 	RgbReserved [32]byte
+}
+
+type DRAWITEMSTRUCT struct {
+	CtlType    uint32
+	CtlID      uint32
+	ItemID     uint32
+	ItemAction uint32
+	ItemState  uint32
+	HwndItem   uintptr
+	HDC        uintptr
+	RcItem     RECT
+	ItemData   uintptr
 }
 
 type BITMAPINFOHEADER struct {
@@ -205,7 +249,7 @@ type INPUT struct {
 	Type uint32
 	_pad uint32
 	Ki   KEYBDINPUT
-	_ext [8]byte // union padding to match MOUSEINPUT (40 bytes on amd64)
+	_ext [8]byte
 }
 
 func utf16Ptr(s string) *uint16 {
@@ -215,6 +259,19 @@ func utf16Ptr(s string) *uint16 {
 
 func rgb(r, g, b byte) uintptr {
 	return uintptr(r) | (uintptr(g) << 8) | (uintptr(b) << 16)
+}
+
+func getSystemDPIScale() float64 {
+	hdc, _, _ := procGetDC.Call(0)
+	if hdc == 0 {
+		return 1.0
+	}
+	dpi, _, _ := procGetDeviceCaps.Call(hdc, LOGPIXELSX)
+	procReleaseDC.Call(0, hdc)
+	if dpi < 72 || dpi > 384 {
+		return 1.0
+	}
+	return float64(dpi) / 96.0
 }
 
 func getWindowText(hwnd uintptr) string {
@@ -437,9 +494,10 @@ func SendKeyHuman(key string, holdMs float64) {
 	procSendInput.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
 }
 
-// Fullscreen translucent drag-to-select ROI overlay
+// Fullscreen translucent drag-to-select ROI overlay (runs cleanly on the locked UI thread without calling PostQuitMessage)
 type roiOverlayState struct {
 	dragging bool
+	closed   bool
 	startX   int32
 	startY   int32
 	currX    int32
@@ -514,7 +572,6 @@ func roiOverlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 				}
 				procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), st.boxBrush)
 				procFrameRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), st.brdBrush)
-				// Thicker 2px border
 				rcInner := RECT{Left: rc.Left + 1, Top: rc.Top + 1, Right: rc.Right - 1, Bottom: rc.Bottom - 1}
 				procFrameRect.Call(hdc, uintptr(unsafe.Pointer(&rcInner)), st.brdBrush)
 			}
@@ -522,7 +579,9 @@ func roiOverlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
 	case WM_DESTROY:
-		procPostQuitMessage.Call(0)
+		if st != nil {
+			st.closed = true
+		}
 		return 0
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
@@ -577,12 +636,12 @@ func RunROISelectorOverlay(hInstance uintptr) (RoiRect, bool) {
 		return RoiRect{}, false
 	}
 
-	procSetLayeredWindowAttributes.Call(hwnd, 0, 95, LWA_ALPHA)
+	procSetLayeredWindowAttributes.Call(hwnd, 0, 100, LWA_ALPHA)
 	procShowWindow.Call(hwnd, SW_SHOW)
 	procUpdateWindow.Call(hwnd)
 
 	var m MSG
-	for {
+	for activeOverlay != nil && !activeOverlay.closed {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(ret) <= 0 {
 			break
